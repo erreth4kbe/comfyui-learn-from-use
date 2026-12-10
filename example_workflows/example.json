@@ -550,7 +550,7 @@
         8,
         "euler",
         "simple",
-        0.7,
+        0.75,
         16,
         ""
       ],
@@ -559,7 +559,7 @@
         "refine_steps": 8,
         "refine_sampler": "euler",
         "refine_scheduler": "simple",
-        "refine_denoise": 0.7,
+        "refine_denoise": 0.75,
         "grow_mask": 16,
         "lfu_panel": ""
       }

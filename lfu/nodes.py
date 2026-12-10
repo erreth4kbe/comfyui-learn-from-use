@@ -190,7 +190,8 @@ class LearnFromUseFeedback:
                 "refine_steps": ("INT", {"default": 8, "min": 1, "max": 100}),
                 "refine_sampler": (comfy.samplers.KSampler.SAMPLERS, {"default": "euler"}),
                 "refine_scheduler": (comfy.samplers.KSampler.SCHEDULERS, {"default": "simple"}),
-                "refine_denoise": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01}),
+                "refine_denoise": ("FLOAT", {"default": 0.75, "min": 0.0, "max": 1.0, "step": 0.01,
+                                             "tooltip": "Denoise for inpaint corrections (used in both modes). About 0.6-0.8 keeps the original layout while still letting structure (e.g. fingers) be redrawn; 1.0 repaints the region from scratch."}),
                 "grow_mask": ("INT", {"default": 16, "min": 0, "max": 256,
                                       "tooltip": "Pixels to expand the mask by before inpainting a correction."}),
             },
@@ -209,7 +210,7 @@ class LearnFromUseFeedback:
 
     def register(self, session=None, images=None, latent=None, positive=None, model=None, vae=None, clip=None,
                  refine_settings=REFINE_FOLLOW, refine_steps=8, refine_sampler="euler",
-                 refine_scheduler="simple", refine_denoise=1.0, grow_mask=16, prompt=None, unique_id=None):
+                 refine_scheduler="simple", refine_denoise=0.75, grow_mask=16, prompt=None, unique_id=None):
         # --- refine branch (D4): a pending request means this run was queued by the panel's inpaint correction button ---
         if session is not None:
             req = S.get_session(session["session"]).take_refine_request()

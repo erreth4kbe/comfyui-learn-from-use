@@ -46,7 +46,7 @@ Swap in the files you have:
 - `LoraLoaderBypassModelOnly` loads the Krea2 turbo LoRA (`krea2_turbo_lora_rank_64_bf16.safetensors`). Remove it and leave `sampling_model` unconnected if you generate with the raw model.
 - Text encoder and VAE are the Comfy-Org Krea-2 files (download links are embedded in the workflow).
 
-The sample uses `beta` 50, rank 16, 8 steps, and `refine_denoise` 0.7.
+The sample uses `beta` 50, rank 16, 8 steps, and `refine_denoise` 0.75.
 
 ## Nodes and wiring
 
@@ -91,7 +91,8 @@ An output node. It shows the generated images, registers each one as a pending s
 | `model`, `vae` (optional) | Needed only for inpaint corrections. `model` is the output of `Learn From Use`. |
 | `clip` (optional) | Needed only if you type a separate correction prompt in the panel. |
 | `refine_settings` (optional) | `follow sampler`: use the steps, sampler and scheduler of the sampler that made the latent. `manual`: use the `refine_*` values below. |
-| `refine_steps`, `refine_sampler`, `refine_scheduler`, `refine_denoise` (optional) | Inpaint settings used by `manual` (and as fallback when the sampler settings cannot be found). |
+| `refine_steps`, `refine_sampler`, `refine_scheduler` (optional) | Inpaint settings used by `manual` (and as fallback when the sampler settings cannot be found). |
+| `refine_denoise` (optional) | Inpaint denoise, used in both modes (default 0.75). |
 | `grow_mask` (optional) | Pixels by which the mask is expanded before inpainting (default 16). |
 
 The inputs are optional so that an unconnected feedback node does not break validation of the whole workflow; unconnected required inputs simply skip sample registration for that run.

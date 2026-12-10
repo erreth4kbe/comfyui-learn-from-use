@@ -81,6 +81,9 @@
       },
       "grow_mask": {
         "tooltip": "Pixels to expand the mask by before inpainting a correction."
+      },
+      "refine_denoise": {
+        "tooltip": "Denoise for inpaint corrections (used in both modes). About 0.6-0.8 keeps the original layout while still letting structure (e.g. fingers) be redrawn; 1.0 repaints the region from scratch."
       }
     }
   }
