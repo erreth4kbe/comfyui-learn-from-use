@@ -38,7 +38,7 @@ Restart ComfyUI. No extra Python packages are required: the node uses only what 
 
 ## Example workflow
 
-`example_workflows/krea2_lora_train_sample.json` is a complete Krea2 setup: raw model for training, turbo LoRA for generation, feedback node with inpaint correction wired. ComfyUI lists it in the workflow template browser under this node pack; you can also drag the file onto the canvas.
+`example_workflows/example.json` is a complete Krea2 setup: raw model for training, turbo LoRA for generation, feedback node with inpaint correction wired. ComfyUI lists it in the workflow template browser under this node pack; you can also drag the file onto the canvas.
 
 Swap in the files you have:
 
