@@ -1,0 +1,87 @@
+{
+  "LearnFromUse": {
+    "inputs": {
+      "model": {
+        "tooltip": "학습 기준 모델: 터보 등 가속 LoRA를 붙이기 전의 원본 Krea2 (int8 권장). 학습과 기준(참조) 예측은 항상 이 모델로 합니다."
+      },
+      "session": {
+        "tooltip": "세션 이름. LoRA와 피드백이 이 이름으로 저장됩니다."
+      },
+      "enabled": {
+        "tooltip": "끄면 모델을 그대로 통과시키며 LoRA도 학습도 없습니다."
+      },
+      "strength": {
+        "tooltip": "생성 시 LoRA 강도 (0 = 끔)."
+      },
+      "train_steps": {
+        "tooltip": "새 피드백이 있을 때 생성 전에 실행하는 옵티마이저 스텝 수."
+      },
+      "rank": {
+        "tooltip": "세션을 처음 만들 때만 사용됩니다."
+      },
+      "loss_mode": {
+        "tooltip": "kto: 좋아요 + 싫어요. sft: 좋아요만."
+      },
+      "beta": {
+        "tooltip": "KTO/DPO beta. r = beta * log(e_ref / e_lora) (상대 오차, 스케일 무관). 2026-12-10 이전 정의(절대 오차 차이, 1000)와 단위가 다릅니다. 실측 log 비가 약 0.005라 5는 신호가 약함 — 50~100에서 보고서의 포화 비율(<30%)을 보며 조정."
+      },
+      "replay": {
+        "tooltip": "매 학습 실행에 섞는 이전 피드백 항목 수."
+      },
+      "sampling_model": {
+        "tooltip": "생성용 모델(선택): 예) 원본 → 터보 LoRA 출력. 연결하면 출력 model = 이 모델 + 학습된 LoRA 입니다. 비우면 위 model에 LoRA를 붙여 냅니다. 같은 원본 모델에서 갈라져 나온 것이어야 합니다."
+      },
+      "force_train": {
+        "tooltip": "켜면 새 피드백이 없어도 매 실행마다 기존 피드백으로 학습합니다 (속도 측정·추가 학습용). 평소에는 끄세요."
+      },
+      "train_resolution": {
+        "tooltip": "학습 해상도(면적 기준, 예: 512 → 약 512×512 픽셀 면적). latent 전체를 비율 유지로 축소해 학습합니다 — 빠르지만 디테일 학습은 약해집니다. 0 = 원본 해상도. 원본보다 크게 늘리지는 않습니다."
+      },
+      "lora_name": {
+        "tooltip": "LoRA 파일 이름 접두어. <storage_dir>/<session>/lora/<이름>_0001.safetensors 형식으로 저장됩니다(번호 = LoRA 버전). 영문·숫자·_-. 외 문자는 _로 바뀝니다."
+      },
+      "keep_snapshots": {
+        "tooltip": "보관할 LoRA 파일 개수(롤링). 새로 저장할 때 오래된 것부터 지웁니다. 이름을 바꿔도 같은 세션의 파일은 함께 셉니다. 0 = 전부 보관."
+      },
+      "storage_dir": {
+        "tooltip": "LoRA·피드백 데이터 저장 폴더 (절대경로). 실제 위치는 <storage_dir>/<session>/ 입니다. 비우면 기본 경로(<ComfyUI user>/learn_from_use)를 씁니다."
+      },
+      "anchor_weight": {
+        "tooltip": "마스크가 있는 샘플(kto): 마스크 밖이 이번 학습 시작 시점 LoRA의 예측에서 벗어나지 않도록 묶는 loss 가중치(원본 OFF가 아니라 직전 LoRA 기준 — 이미 배운 것은 되돌리지 않음). 국소 수정이 이미지 전체 열화로 번지는 것을 막습니다. 0 = 끔."
+      }
+    },
+    "outputs": {
+      "0": {
+        "tooltip": "생성용 모델 = (sampling_model이 연결돼 있으면 그것, 아니면 model) + 학습된 LoRA. KSampler와 피드백 노드 model에 연결하세요. 학습 기준 원본은 내보내지 않습니다."
+      },
+      "1": {
+        "tooltip": "세션 정보 (피드백 노드 session에 연결)."
+      },
+      "2": {
+        "tooltip": "비교용: 같은 생성용 모델에서 학습 LoRA만 끈 것. 두 번째 KSampler(같은 seed·프롬프트)에 연결해 Image Comparer 등으로 LoRA 적용 전후를 봅니다. 피드백 노드에는 연결하지 마세요."
+      }
+    }
+  },
+  "LearnFromUseFeedback": {
+    "inputs": {
+      "latent": {
+        "tooltip": "같은 배치의 KSampler 출력 latent."
+      },
+      "model": {
+        "tooltip": "수정 생성용: Learn From Use 노드의 model 출력(KSampler에 들어가는 것과 같은 모델)."
+      },
+      "vae": {
+        "tooltip": "수정 생성용: 디코딩할 VAE."
+      },
+      "clip": {
+        "tooltip": "수정 프롬프트용: 패널에 수정 프롬프트를 적을 때 필요합니다(프롬프트에 쓰는 CLIP 로더 연결). 프롬프트를 비우면 원래 프롬프트로 인페인트하므로 없어도 됩니다."
+      },
+      "refine_settings": {
+        "tooltip": "샘플러 따라가기(follow sampler): latent 입력을 만든 샘플러의 steps·sampler·scheduler를 그대로 씁니다 (찾지 못한 값만 아래 refine_* 값 사용). 직접 지정(manual): 아래 값만 씁니다."
+      },
+      "grow_mask": {
+        "tooltip": "수정 생성 시 마스크를 이 픽셀 수만큼 확장한 뒤 인페인트합니다."
+      }
+    }
+  }
+}

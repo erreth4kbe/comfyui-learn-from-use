@@ -1,0 +1,87 @@
+{
+  "LearnFromUse": {
+    "inputs": {
+      "model": {
+        "tooltip": "Training base model: the original Krea2 (int8 recommended), before any acceleration LoRA such as Turbo is attached. Training and reference predictions always use this model."
+      },
+      "session": {
+        "tooltip": "Session name; LoRA/feedback are stored under this name."
+      },
+      "enabled": {
+        "tooltip": "Off: model passes through, no LoRA, no training."
+      },
+      "strength": {
+        "tooltip": "LoRA strength at generation time (0 = off)."
+      },
+      "train_steps": {
+        "tooltip": "Optimizer steps run before generation when new feedback exists."
+      },
+      "rank": {
+        "tooltip": "Only used when the session is first created."
+      },
+      "loss_mode": {
+        "tooltip": "kto: likes + dislikes. sft: likes only."
+      },
+      "beta": {
+        "tooltip": "KTO/DPO beta. r = beta * log(e_ref / e_lora), where e is the relative error (scale-independent). Units differ from the definition before 2026-12-10 (absolute error difference, 1000). The measured log ratio is about 0.005, so 5 is a weak signal - tune 50-100 while watching the report's saturated ratio (keep it below 30%)."
+      },
+      "replay": {
+        "tooltip": "Older feedback items mixed into each training run."
+      },
+      "sampling_model": {
+        "tooltip": "Optional generation model, e.g. original -> Turbo LoRA output. When connected, the output model = this model + the trained LoRA. When empty, the LoRA is attached to the model above. Must branch off the same original model."
+      },
+      "force_train": {
+        "tooltip": "When on, trains on the existing feedback on every run even without new feedback (for speed measurement or extra training). Leave it off normally."
+      },
+      "train_resolution": {
+        "tooltip": "Training resolution by area (e.g. 512 = about 512x512 pixels of area). The whole latent is downscaled keeping its aspect ratio - faster, but fine detail is learned less well. 0 = original resolution. Never scaled up beyond the original."
+      },
+      "lora_name": {
+        "tooltip": "LoRA file name prefix. Saved as <storage_dir>/<session>/lora/<name>_0001.safetensors (the number is the LoRA version). Characters other than letters, digits and _-. are replaced with _."
+      },
+      "keep_snapshots": {
+        "tooltip": "Number of LoRA files to keep (rolling). The oldest are deleted when a new one is saved. Files of the same session are counted together even if you change the name prefix. 0 = keep all."
+      },
+      "storage_dir": {
+        "tooltip": "Folder for LoRA and feedback data (absolute path). The actual location is <storage_dir>/<session>/. When empty, the default path (<ComfyUI user>/learn_from_use) is used."
+      },
+      "anchor_weight": {
+        "tooltip": "For samples with a mask (kto): loss weight that keeps the area outside the mask from drifting away from the prediction of the LoRA as it was at the start of this training run (relative to the previous LoRA, not the original model - what was already learned is not undone). Stops a local correction from degrading the whole image. 0 = off."
+      }
+    },
+    "outputs": {
+      "0": {
+        "tooltip": "Generation model = (sampling_model if connected, else model) + the trained LoRA. Connect it to the KSampler and to the feedback node's model. The raw training base is not output."
+      },
+      "1": {
+        "tooltip": "Session info (connect to the feedback node's session)."
+      },
+      "2": {
+        "tooltip": "For comparison: the same generation model with only the trained LoRA turned off. Connect it to a second KSampler (same seed and prompt) and compare before/after with an Image Comparer or similar. Do not connect it to the feedback node."
+      }
+    }
+  },
+  "LearnFromUseFeedback": {
+    "inputs": {
+      "latent": {
+        "tooltip": "KSampler output latent of the same batch."
+      },
+      "model": {
+        "tooltip": "For inpaint correction: the model output of the Learn From Use node (the same model that feeds the KSampler)."
+      },
+      "vae": {
+        "tooltip": "For inpaint correction: the VAE used for decoding."
+      },
+      "clip": {
+        "tooltip": "For the correction prompt: needed when you type a correction prompt in the panel (connect the CLIP loader used for your prompts). Not needed if you leave the prompt empty, since the original prompt is then used for inpainting."
+      },
+      "refine_settings": {
+        "tooltip": "follow sampler: uses the steps, sampler and scheduler of the sampler that produced the latent input (only values it cannot find fall back to the refine_* values below). manual: uses only the values below."
+      },
+      "grow_mask": {
+        "tooltip": "Pixels to expand the mask by before inpainting a correction."
+      }
+    }
+  }
+}

@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+# local-only: Korean development journal, screenshots, exported reports
+docs/dev-notes-ko.md
+*.jpg
+*.pdf

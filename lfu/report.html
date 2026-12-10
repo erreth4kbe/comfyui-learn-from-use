@@ -1,0 +1,415 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Learn From Use - training report</title>
+<style>
+:root{--surface:#fff;--text-primary:#191919;--text-secondary:#666;--grid:#ebebeb;--axis:#ccc;--marker:#999;--series-1:#257de0;--series-2:#f47230;--series-3:#00b894}
+@media (prefers-color-scheme: dark){:root{--surface:#191919;--text-primary:#efefef;--text-secondary:#9c9c9c;--grid:#2e2e2e;--axis:#444;--marker:#777;--series-1:#338ced;--series-2:#e76624;--series-3:#00a888}}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{background:var(--surface);color:var(--text-primary);font:13px/1.5 system-ui,-apple-system,"Segoe UI","Malgun Gothic",sans-serif;padding:16px;max-width:1400px;margin:0 auto;overflow-x:hidden}
+h1{font-size:18px;margin:0 0 4px}
+#summary{color:var(--text-secondary);margin-bottom:8px}
+#changes{color:var(--text-secondary);font-size:12px;margin:0 0 10px;padding:0;list-style:none;display:flex;flex-wrap:wrap;gap:4px 14px}
+.controls{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;margin:10px 0 14px}
+.controls label{display:flex;align-items:center;gap:6px;color:var(--text-primary)}
+select,button{font:inherit;color:var(--text-primary);background:var(--surface);border:1px solid var(--axis);border-radius:6px;padding:3px 8px}
+button{cursor:pointer}
+input[type=range]{width:140px}
+#msg{padding:12px;border:1px solid var(--grid);border-radius:8px;color:var(--text-secondary);margin-bottom:12px}
+#msg.err{color:var(--text-primary);border-color:var(--series-2)}
+#grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+@media (max-width:800px){#grid{grid-template-columns:minmax(0,1fr)}}
+.card{border:1px solid var(--grid);border-radius:8px;padding:10px 10px 6px;position:relative;min-width:0}
+.card h2{font-size:13px;margin:0}
+.cap{color:var(--text-secondary);font-size:12px;margin:2px 0 6px}
+.legend{display:flex;flex-wrap:wrap;gap:2px 12px;margin-bottom:4px;font-size:12px}
+.sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.plot{position:relative}
+svg{display:block;max-width:100%}
+svg text{fill:var(--text-secondary);font-size:11px}
+.tip{position:absolute;display:none;pointer-events:none;background:var(--surface);color:var(--text-primary);border:1px solid var(--axis);border-radius:6px;padding:6px 8px;font-size:12px;line-height:1.5;white-space:nowrap;z-index:5;box-shadow:0 2px 8px rgba(0,0,0,.18)}
+.tip b{font-weight:600}
+.tip .t{color:var(--text-secondary)}
+.empty{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:var(--text-secondary);text-align:center;padding:0 12px}
+#tablewrap{overflow-x:auto;margin-top:14px;border:1px solid var(--grid);border-radius:8px;max-height:480px;overflow-y:auto}
+table{border-collapse:collapse;width:100%;font-size:12px;font-variant-numeric:tabular-nums}
+th,td{padding:3px 8px;text-align:right;border-bottom:1px solid var(--grid);white-space:nowrap}
+th{position:sticky;top:0;background:var(--surface);color:var(--text-secondary);font-weight:600}
+td:nth-child(3),th:nth-child(3){text-align:left}
+</style>
+</head>
+<body>
+<h1 id="h1">Learn From Use - training report</h1>
+<div id="summary"></div>
+<ul id="changes"></ul>
+<div class="controls">
+  <label><span data-i18n="session"></span> <select id="session"></select></label>
+  <button id="refresh" type="button" data-i18n="refresh">Refresh</button>
+  <label><span data-i18n="smoothing"></span> <input id="smooth" type="range" min="0" max="0.99" step="0.01" value="0.6"><span id="smoothv">0.60</span></label>
+  <label><span data-i18n="range"></span> <select id="range"><option value="0" data-i18n="range_all">All</option><option value="50" data-i18n="range_last" data-n="50">Last 50</option><option value="200" data-i18n="range_last" data-n="200">Last 200</option></select></label>
+  <label><input id="tbl" type="checkbox"> <span data-i18n="show_table"></span></label>
+</div>
+<div id="msg" hidden></div>
+<div id="grid"></div>
+<div id="tablewrap" hidden></div>
+
+<script>
+'use strict';
+const base = location.pathname.replace(/report\/?$/, '');
+const $ = id => document.getElementById(id);
+
+// ---- i18n: English default, Korean available. ?lang=ko|en wins; else ComfyUI's Comfy.Locale setting; else the browser.
+const I18N = {
+  en: {
+    title: 'Learn From Use - training report',
+    session: 'Session', refresh: 'Refresh', smoothing: 'Smoothing', range: 'Range', range_all: 'All',
+    range_last: 'Last {n}', show_table: 'Show table',
+    loading: 'Loading...', error: 'Error: {msg}', no_runs: 'No training records yet',
+    summary: 'Session {session} · {runs} runs · latest version {ver} · {likes} Like / {dislikes} Dislike · last run {last}',
+    ch_loss_t: 'Loss (loss_mean)', ch_loss_c: 'Mean training loss. Lower is better.',
+    ch_reward_t: 'Reward r by label', ch_reward_c: 'Training is going the right way when Likes move above 0 and Dislikes below 0.',
+    s_like_r: 'Like r', s_dislike_r: 'Dislike r', s_pair_margin: 'Correction pair margin',
+    ch_solved_t: 'Solved / saturated ratio',
+    ch_solved_c: 'Saturated should stay below 30%. If solved rises over time, previously trained samples are being retained.',
+    s_solved: 'solved', s_saturated: 'saturated',
+    ch_norm_t: 'LoRA size (lora_norm)', ch_norm_c: 'Overall size of the LoRA weight change. A gradual increase is normal; watch out for sudden jumps.',
+    ch_step_t: 'LoRA change per run (lora_step)', ch_step_c: 'How much the LoRA changed in this run. Small and stable is better.',
+    ch_anchor_t: 'Drift outside the mask (anchor_mean)', ch_anchor_c: 'How much the area outside the mask changed relative to the start of the run. Lower is better.',
+    ch_kto_t: 'KTO reference z (kto_z)', ch_kto_c: 'Reference reward value used by KTO. Good if stable, without sudden jumps.',
+    ch_count_t: 'Cumulative feedback', ch_count_c: 'Number of Likes / Dislikes collected in the session so far.',
+    s_likes: 'Likes', s_dislikes: 'Dislikes',
+    ch_time_t: 'Run time (seconds)', ch_time_c: 'Time taken by one run. Shorter is better.',
+    ch_rate_t: 'Feedback rate by version range',
+    ch_rate_c: 'Share of images generated with that LoRA version that got a Dislike / Like (consecutive versions are pooled until they cover at least {n} generated images). If training works, the Dislike rate should slowly fall.',
+    s_like_rate: 'Like rate', s_dislike_rate: 'Dislike rate',
+    x_generated: 'Generated', x_like_dislike: 'Like / Dislike',
+    empty_default: 'No data - this value is only recorded for later runs',
+    empty_rate: 'No data - generated image counts are only recorded for new generations',
+    tip_smooth: 'smoothed {v}',
+    col_ver: 'Version', col_time: 'Time'
+  },
+  ko: {
+    title: 'Learn From Use - 학습 리포트',
+    session: '세션', refresh: '새로고침', smoothing: '스무딩', range: '범위', range_all: '전체',
+    range_last: '최근 {n}', show_table: '표 보기',
+    loading: '불러오는 중...', error: '오류: {msg}', no_runs: '아직 학습 기록이 없습니다',
+    summary: '세션 {session} · 실행 {runs}회 · 최신 버전 {ver} · 좋아요 {likes} / 싫어요 {dislikes} · 마지막 실행 {last}',
+    ch_loss_t: '손실 (loss_mean)', ch_loss_c: '학습 손실의 평균. 낮아질수록 좋음.',
+    ch_reward_t: '라벨별 보상 r', ch_reward_c: '좋아요는 0 위, 싫어요는 0 아래로 벌어지면 학습이 맞는 방향.',
+    s_like_r: '좋아요 r', s_dislike_r: '싫어요 r', s_pair_margin: '수정 쌍 margin',
+    ch_solved_t: '해결/포화 비율',
+    ch_solved_c: '포화(saturated)는 30% 미만이 건강함. 해결(solved)이 시간에 따라 오르면 학습한 샘플이 유지된다는 뜻.',
+    s_solved: '해결 solved', s_saturated: '포화 saturated',
+    ch_norm_t: 'LoRA 크기 (lora_norm)', ch_norm_c: 'LoRA 가중치 변화량 전체의 크기. 완만히 커지는 것이 정상, 급증은 주의.',
+    ch_step_t: '실행당 LoRA 변화량 (lora_step)', ch_step_c: '이번 실행에서 LoRA가 바뀐 정도. 작고 안정적일수록 좋음.',
+    ch_anchor_t: '마스크 밖 이탈 (anchor_mean)', ch_anchor_c: '마스크 밖 영역이 실행 시작 시점 대비 변한 정도. 낮을수록 좋음.',
+    ch_kto_t: 'KTO 기준점 z (kto_z)', ch_kto_c: 'KTO가 쓰는 기준 보상값. 급격히 튀지 않고 안정적이면 좋음.',
+    ch_count_t: '누적 피드백 수', ch_count_c: '세션에서 지금까지 쌓인 좋아요/싫어요 수.',
+    s_likes: '좋아요', s_dislikes: '싫어요',
+    ch_time_t: '실행 시간 (seconds)', ch_time_c: '실행 1회의 소요 시간. 짧을수록 좋음.',
+    ch_rate_t: '버전 구간별 피드백 비율',
+    ch_rate_c: '그 LoRA 버전으로 생성한 이미지 중 싫어요/좋아요를 누른 비율 (생성 {n}장 이상씩 묶음). 학습이 효과가 있으면 싫어요율이 서서히 내려감.',
+    s_like_rate: '좋아요율', s_dislike_rate: '싫어요율',
+    x_generated: '생성', x_like_dislike: '좋아요 / 싫어요',
+    empty_default: '기록 없음 — 이 값은 이후 실행부터 기록됩니다',
+    empty_rate: '기록 없음 — 생성 수는 이번 업데이트 이후 생성부터 기록됩니다',
+    tip_smooth: '스무딩 {v}',
+    col_ver: '버전', col_time: '시간'
+  }
+};
+let LANG = (navigator.language || 'en').toLowerCase().startsWith('ko') ? 'ko' : 'en';
+function t(key,params){
+  let s=(I18N[LANG]&&I18N[LANG][key]);if(s==null)s=I18N.en[key];if(s==null)s=key;
+  return params?s.replace(/\{(\w+)\}/g,(m,k)=>params[k]!=null?String(params[k]):m):s;
+}
+function tt(x){return Object.prototype.hasOwnProperty.call(I18N.en,x)?t(x):x;}   // translate known keys, pass raw names through
+function applyStatic(){
+  document.documentElement.lang=LANG;document.title=t('title');$('h1').textContent=t('title');
+  document.querySelectorAll('[data-i18n]').forEach(e=>{e.textContent=t(e.dataset.i18n,{n:e.dataset.n});});
+}
+function setLang(l){LANG=l;applyStatic();}
+async function detectLang(){
+  const q=new URLSearchParams(location.search).get('lang');
+  if(q==='ko'||q==='en')return q;
+  try{   // ComfyUI user setting (a JSON string); 404/empty when unset. Never let this block or break the page.
+    const root=location.pathname.replace(/learn_from_use\/report\/?$/,'');
+    const ctl=new AbortController();const to=setTimeout(()=>ctl.abort(),3000);
+    const r=await fetch(root+'settings/Comfy.Locale',{signal:ctl.signal});clearTimeout(to);
+    if(r.ok){const v=await r.json();if(typeof v==='string'&&v)return v.toLowerCase().startsWith('ko')?'ko':'en';}
+  }catch(e){}
+  return (navigator.language||'en').toLowerCase().startsWith('ko')?'ko':'en';
+}
+const PH = 180, ML = 46, MR = 10, MT = 8, MB = 22;
+const CHANGE_KEYS = [['beta','β'],['lr','lr'],['rank','rank'],['anchor_weight','anchor'],['train_resolution','res'],['mode','mode']];
+
+const CHARTS = [
+  {t:'ch_loss_t', cap:'ch_loss_c', s:[['loss_mean','loss']]},
+  {t:'ch_reward_t', cap:'ch_reward_c', zero:true, ref0:true,
+   s:[['r_like','s_like_r'],['r_dislike','s_dislike_r'],['margin_pair','s_pair_margin']]},
+  {t:'ch_solved_t', cap:'ch_solved_c',
+   pct:true, y01:true, s:[['solved_frac','s_solved'],['saturated_frac','s_saturated']]},
+  {t:'ch_norm_t', cap:'ch_norm_c', zero:true, s:[['lora_norm','lora_norm']]},
+  {t:'ch_step_t', cap:'ch_step_c', zero:true, s:[['lora_step','lora_step']],
+   extra:r=>{const a=nv(r.lora_step),b=nv(r.lora_norm);return a!=null&&b?['step/norm',fmtPct(a/b)]:null;}},
+  {t:'ch_anchor_t', cap:'ch_anchor_c', s:[['anchor_mean','anchor_mean']]},
+  {t:'ch_kto_t', cap:'ch_kto_c', s:[['kto_z','kto_z']]},
+  {t:'ch_count_t', cap:'ch_count_c', zero:true, s:[['n_like','s_likes'],['n_dislike','s_dislikes']]},
+  {t:'ch_time_t', cap:'ch_time_c', zero:true, s:[['seconds','seconds']],
+   extra:r=>{const o=[];if(nv(r.step_s)!=null)o.push(['step_s',fmt(r.step_s)+' s']);if(nv(r.batch_size)!=null)o.push(['batch',fmt(r.batch_size)]);return o.length?o:null;}}
+];
+
+// dislike rate per LoRA version: consecutive versions are pooled until a bin has >= BIN_MIN generated images
+const BIN_MIN = 20;
+const RATE_CHART = {t:'ch_rate_t', wide:true, solo:true, pct:true, zero:true,
+  cap:'ch_rate_c', capP:{n:BIN_MIN},
+  empty:'empty_rate',
+  s:[['like_rate','s_like_rate'],['dislike_rate','s_dislike_rate']],
+  extra:b=>[[t('x_generated'),String(b.generated)],[t('x_like_dislike'),b.like+' / '+b.dislike]]};
+
+function rateBins(versions){
+  const bins=[];let b=null;
+  for(const v of versions||[]){
+    if(!b)b={v0:v.v,v1:v.v,generated:0,like:0,dislike:0};
+    b.v1=v.v;b.generated+=v.generated;b.like+=v.like;b.dislike+=v.dislike;
+    if(b.generated>=BIN_MIN){bins.push(b);b=null;}
+  }
+  if(b&&b.generated)bins.push(b);   // last, still filling bin (tooltip shows its size)
+  for(const x of bins){
+    x._label=x.v0===x.v1?'v'+x.v0:'v'+x.v0+'–'+x.v1;
+    x.like_rate=x.generated?x.like/x.generated:null;x.dislike_rate=x.generated?x.dislike/x.generated:null;
+  }
+  return bins;
+}
+
+let DATA = null, SESS = [], cur = '', cards = [], hoverFns = [], rDebounce = 0;
+
+function nv(v){return (typeof v==='number'&&isFinite(v))?v:null;}
+function fmt(v){if(v==null)return '-';if(v===0)return '0';return String(Number(v.toPrecision(3)));}
+function fmtPct(v){return v==null?'-':Number((v*100).toPrecision(3))+'%';}
+function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+function p2(n){return String(n).padStart(2,'0');}
+function fmtTime(ts){ts=nv(ts);if(ts==null)return '-';const d=new Date(ts*1000);return d.getFullYear()+'-'+p2(d.getMonth()+1)+'-'+p2(d.getDate())+' '+p2(d.getHours())+':'+p2(d.getMinutes());}
+function ver(r){const v=nv(r.lora_version);return v==null?null:'v'+v;}
+
+function ema(vals, w){ // TensorBoard-style, debiased; null stays a gap
+  let last=0, cnt=0; const out=[];
+  for(const v of vals){
+    if(v==null){out.push(null);continue;}
+    last=last*w+(1-w)*v; cnt++;
+    out.push(last/(1-Math.pow(w,cnt)));
+  }
+  return out;
+}
+function niceTicks(lo,hi,n){
+  if(hi<=lo){const d=Math.abs(lo)||1;lo-=d*0.5;hi+=d*0.5;}
+  const raw=(hi-lo)/n, mag=Math.pow(10,Math.floor(Math.log10(raw))), f=raw/mag;
+  const step=(f<=1?1:f<=2?2:f<=5?5:10)*mag;
+  const a=Math.floor(lo/step+1e-9)*step, b=Math.ceil(hi/step-1e-9)*step, t=[];
+  for(let v=a;v<=b+step*1e-6;v+=step)t.push(Number(v.toPrecision(12)));
+  return t;
+}
+function segments(vals){ // [[idx,...],...] runs of non-null
+  const segs=[];let c=null;
+  vals.forEach((v,i)=>{if(v==null){c=null;}else{if(!c){c=[];segs.push(c);}c.push(i);}});
+  return segs;
+}
+
+function configChanges(runs){
+  const out=[];
+  for(let i=1;i<runs.length;i++){
+    const parts=[];
+    for(const [k,lab] of CHANGE_KEYS){
+      const a=runs[i-1][k], b=runs[i][k];
+      if(a!=null&&b!=null&&a!==b)parts.push(lab+' '+fmt0(a)+'→'+fmt0(b));
+    }
+    if(parts.length)out.push({i,text:parts.join(', ')});
+  }
+  return out;
+}
+function fmt0(v){return typeof v==='number'?fmt(v):String(v);}
+
+async function getJSON(url){
+  const r=await fetch(url);let j=null;
+  try{j=await r.json();}catch(e){}
+  if(!r.ok||(j&&j.error))throw new Error((j&&j.error)||('HTTP '+r.status));
+  return j;
+}
+function showMsg(t,err){const m=$('msg');m.hidden=!t;m.textContent=t||'';m.className=err?'err':'';}
+
+async function load(initial){
+  try{
+    showMsg(t('loading'));
+    if(initial){
+      SESS=(await getJSON(base+'sessions')).sessions||[];
+      const q=new URLSearchParams(location.search).get('session');
+      cur=(q&&SESS.includes(q))?q:(SESS.includes('default')?'default':(SESS[0]||''));
+      $('session').innerHTML=SESS.map(s=>`<option value="${esc(s)}">${esc(s)}</option>`).join('');
+      $('session').value=cur;
+    }
+    if(!cur){DATA={session:'',runs:[],feedback:[]};showMsg('');render();return;}
+    DATA=await getJSON(base+'report_data?session='+encodeURIComponent(cur));
+    showMsg('');render();
+  }catch(e){
+    DATA=null;$('grid').innerHTML='';$('summary').textContent='';$('changes').innerHTML='';$('tablewrap').hidden=true;
+    showMsg(t('error',{msg:e.message}),true);
+  }
+}
+
+function render(){
+  if(!DATA)return;
+  const runs=DATA.runs||[], fb=DATA.feedback||[];
+  const w=+$('smooth').value; $('smoothv').textContent=w.toFixed(2);
+  const rng=+$('range').value;
+  const e=runs.length, s=(rng&&e>rng)?e-rng:0;
+  const changes=configChanges(runs);
+  const last=runs[runs.length-1];
+  // session totals from the latest run (includes items merged from older sessions); log events as fallback
+  const lastN=[...runs].reverse().find(r=>nv(r.n_like)!=null);
+  const likes=lastN?lastN.n_like:fb.filter(f=>f.label==='like').length;
+  const dis=lastN?lastN.n_dislike:fb.filter(f=>f.label==='dislike').length;
+  $('summary').textContent=t('summary',{session:DATA.session,runs:runs.length,ver:last&&ver(last)||'-',likes,dislikes:dis,last:last?fmtTime(last.ts):'-'});
+  $('changes').innerHTML=changes.map(c=>`<li>#${c.i}${ver(runs[c.i])?' ('+ver(runs[c.i])+')':''}: ${esc(c.text)}</li>`).join('');
+  const grid=$('grid');
+  hoverFns=[];
+  if(!runs.length){grid.innerHTML='';showMsg(t('no_runs'));renderTable(runs);return;}
+  showMsg('');
+  grid.innerHTML='';
+  const bins=rateBins(DATA.versions);
+  drawChart(grid,RATE_CHART,-1,bins,0,bins.length,0,[]);   // own x axis (versions) -> no smoothing, no markers
+  CHARTS.forEach((c,ci)=>drawChart(grid,c,ci,runs,s,e,w,changes));
+  renderTable(runs);
+}
+
+function drawChart(grid,c,ci,runs,s,e,w,changes){
+  const card=document.createElement('div');card.className='card';
+  if(c.wide)card.style.gridColumn='1 / -1';
+  const colors=['var(--series-1)','var(--series-2)','var(--series-3)'];
+  const n=e-s;
+  let html=`<h2>${esc(t(c.t))}</h2><div class="cap">${esc(t(c.cap,c.capP))}</div>`;
+  if(c.s.length>1)html+='<div class="legend">'+c.s.map((q,i)=>`<span><span class="sw" style="background:${colors[i]}"></span>${esc(tt(q[1]))}</span>`).join('')+'</div>';
+  html+='<div class="plot"></div><div class="tip"></div>';
+  card.innerHTML=html;grid.appendChild(card);
+  const plot=card.querySelector('.plot'), tip=card.querySelector('.tip');
+  const W=Math.max(200,Math.floor(plot.clientWidth)), H=PH+MT+MB, pw=W-ML-MR;
+  // series data
+  const ser=c.s.map((q,i)=>{
+    const raw=runs.slice(s,e).map(r=>nv(r[q[0]]));
+    return {key:q[0],label:tt(q[1]),color:colors[i],raw,sm:w>0?ema(raw,w):raw};
+  });
+  const any=ser.some(x=>x.raw.some(v=>v!=null));
+  plot.style.height=H+'px';
+  if(!any){plot.innerHTML=`<div class="empty">${esc(t(c.empty||'empty_default'))}</div>`;return;}
+  // y range
+  let lo=Infinity,hi=-Infinity;
+  for(const x of ser)for(const v of x.raw)if(v!=null){lo=Math.min(lo,v);hi=Math.max(hi,v);}
+  if(c.y01){lo=0;hi=1;}else{
+    if(c.zero||c.ref0){lo=Math.min(lo,0);hi=Math.max(hi,0);}
+    if(c.zero&&!c.ref0&&lo>=0)lo=0;
+    const pad=(hi-lo)*0.05||Math.abs(hi)*0.05||0.5;
+    if(!(lo===0&&c.zero&&!c.ref0))lo-=pad;hi+=pad;
+  }
+  const ticks=niceTicks(lo,hi,4);
+  if(!c.y01){lo=Math.min(lo,ticks[0]);hi=Math.max(hi,ticks[ticks.length-1]);}
+  const X=i=>ML+(n===1?pw/2:(i-s)/(n-1)*pw);
+  const Y=v=>MT+PH-(v-lo)/(hi-lo)*PH;
+  const yl=v=>c.pct?fmtPct(v):fmt(v);
+  let g='';
+  for(const t of ticks){if(t<lo-1e-9||t>hi+1e-9)continue;const y=Y(t);
+    g+=`<line x1="${ML}" x2="${W-MR}" y1="${y}" y2="${y}" stroke="var(--grid)"/><text x="${ML-6}" y="${y+4}" text-anchor="end">${yl(t)}</text>`;}
+  g+=`<line x1="${ML}" x2="${W-MR}" y1="${MT+PH}" y2="${MT+PH}" stroke="var(--axis)"/>`;
+  if(c.ref0&&lo<0&&hi>0)g+=`<line x1="${ML}" x2="${W-MR}" y1="${Y(0)}" y2="${Y(0)}" stroke="var(--axis)" stroke-dasharray="2 3"/>`;
+  // x ticks
+  const nt=Math.max(2,Math.min(n,Math.floor(pw/64)));
+  const seen=new Set();
+  for(let k=0;k<nt;k++){
+    const i=s+(nt===1?0:Math.round(k*(n-1)/(nt-1)));
+    if(seen.has(i))continue;seen.add(i);
+    const r=runs[i];
+    g+=`<text x="${X(i)}" y="${MT+PH+15}" text-anchor="middle">${esc(r._label||ver(r)||'#'+i)}</text>`;
+  }
+  // config markers
+  changes.forEach(ch=>{
+    if(ch.i<s||ch.i>=e)return;
+    const x=X(ch.i);
+    g+=`<line x1="${x}" x2="${x}" y1="${MT}" y2="${MT+PH}" stroke="var(--marker)" stroke-dasharray="4 3"/>`;
+    if(ci===0){const right=x>ML+pw*0.6;g+=`<text x="${right?x-3:x+3}" y="${MT+9}" text-anchor="${right?'end':'start'}" style="font-size:10px">${esc(ch.text)}</text>`;}
+  });
+  // lines
+  const path=(vals,idx)=>{
+    let d='';for(const sg of segs(vals))d+='M'+sg.map(j=>X(s+j).toFixed(1)+' '+Y(vals[j]).toFixed(1)).join('L');
+    return d;
+  };
+  const segs=segments;
+  for(const x of ser){
+    if(w>0)g+=`<path d="${path(x.raw)}" fill="none" stroke="${x.color}" stroke-width="1" stroke-opacity="0.25" stroke-linejoin="round"/>`;
+    const main=x.sm;
+    g+=`<path d="${path(main)}" fill="none" stroke="${x.color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+    for(const sg of segments(main))if(sg.length===1)g+=`<circle cx="${X(s+sg[0])}" cy="${Y(main[sg[0]])}" r="4" fill="${x.color}"/>`;
+  }
+  g+=`<line class="xh" y1="${MT}" y2="${MT+PH}" stroke="var(--text-secondary)" stroke-width="1" visibility="hidden"/>`;
+  g+=`<rect class="hit" x="${ML}" y="${MT}" width="${pw}" height="${PH}" fill="transparent"/>`;
+  plot.innerHTML=`<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">${g}</svg>`;
+  const svg=plot.querySelector('svg'), xh=svg.querySelector('.xh');
+  const setH=(i,active,px)=>{
+    if(i==null){xh.setAttribute('visibility','hidden');tip.style.display='none';return;}
+    const x=X(i);xh.setAttribute('x1',x);xh.setAttribute('x2',x);xh.setAttribute('visibility','visible');
+    if(!active){tip.style.display='none';return;}
+    const r=runs[i], k=i-s;
+    let t=r._label?`<b>${esc(r._label)}</b>`:`<b>${ver(r)||'#'+i}</b> <span class="t">#${i} · ${fmtTime(r.ts)}</span>`;
+    for(const q of ser){
+      const rv=q.raw[k], sv=q.sm[k];
+      let val=rv==null?'-':(c.pct?fmtPct(rv):fmt(rv));
+      if(w>0&&rv!=null)val+=` <span class="t">(${esc(t('tip_smooth',{v:c.pct?fmtPct(sv):fmt(sv)}))})</span>`;
+      t+=`<br><span class="sw" style="background:${q.color}"></span>${esc(q.label)}: ${val}`;
+    }
+    if(c.extra){let ex=c.extra(r);if(ex){if(!Array.isArray(ex[0]))ex=[ex];for(const [a,b] of ex)t+=`<br><span class="t">${esc(a)}: ${esc(b)}</span>`;}}
+    tip.innerHTML=t;tip.style.display='block';
+    const cw=card.clientWidth, tw=tip.offsetWidth;
+    let left=plot.offsetLeft+x+12; if(left+tw>cw-4)left=plot.offsetLeft+x-tw-12; if(left<2)left=2;
+    tip.style.left=left+'px';tip.style.top=(plot.offsetTop+MT+10)+'px';
+  };
+  const peers=c.solo?[setH]:hoverFns;   // solo chart has its own x axis -> no shared crosshair
+  if(!c.solo)hoverFns.push(setH);
+  const hit=svg.querySelector('.hit');
+  hit.addEventListener('mousemove',ev=>{
+    const rc=svg.getBoundingClientRect();
+    const px=(ev.clientX-rc.left)*(W/rc.width);
+    const i=s+(n===1?0:Math.max(0,Math.min(n-1,Math.round((px-ML)/pw*(n-1)))));
+    peers.forEach(f=>f(i,f===setH));   // empty charts register no handler -> compare by identity, not index
+  });
+  hit.addEventListener('mouseleave',()=>peers.forEach(f=>f(null)));
+}
+
+function renderTable(runs){
+  const box=$('tablewrap');
+  box.hidden=!$('tbl').checked||!runs.length;
+  if(box.hidden)return;
+  const cols=[['#',null],[t('col_ver'),null],[t('col_time'),null],['loss_mean','loss_mean'],['r_like','r_like'],['r_dislike','r_dislike'],['solved','solved_frac','p'],['saturated','saturated_frac','p'],['lora_norm','lora_norm'],['lora_step','lora_step'],['anchor_mean','anchor_mean'],['beta','beta'],['lr','lr'],['rank','rank']];
+  let h='<table><thead><tr>'+cols.map(c=>`<th>${c[0]}</th>`).join('')+'</tr></thead><tbody>';
+  runs.forEach((r,i)=>{
+    h+=`<tr><td>${i}</td><td>${ver(r)||'-'}</td><td>${fmtTime(r.ts)}</td>`;
+    for(const c of cols.slice(3)){const v=nv(r[c[1]]);h+=`<td>${v==null?'-':(c[2]==='p'?fmtPct(v):fmt(v))}</td>`;}
+    h+='</tr>';
+  });
+  box.innerHTML=h+'</tbody></table>';
+}
+
+$('refresh').onclick=()=>load(false);
+$('session').onchange=e=>{
+  cur=e.target.value;
+  const u=new URL(location.href);u.searchParams.set('session',cur);history.replaceState(null,'',u);
+  load(false);
+};
+$('smooth').oninput=render;
+$('range').onchange=render;
+$('tbl').onchange=render;
+window.addEventListener('resize',()=>{clearTimeout(rDebounce);rDebounce=setTimeout(render,150);});
+applyStatic();   // browser language first; the ComfyUI setting (if different) is applied when it arrives
+load(true);
+detectLang().then(l=>{if(l!==LANG){setLang(l);if(DATA)render();}});
+</script>
+</body>
+</html>
