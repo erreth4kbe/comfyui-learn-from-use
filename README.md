@@ -36,6 +36,18 @@ git clone https://github.com/<your-account>/comfyui-learn-from-use
 
 Restart ComfyUI. No extra Python packages are required: the node uses only what ComfyUI already ships (PyTorch, NumPy, Pillow, and ComfyUI's own training helpers from `comfy_extras.nodes_train`). Use a ComfyUI version that includes the LoRA training nodes and the bypass-mode weight adapters.
 
+## Example workflow
+
+`example_workflows/krea2_lora_train_sample.json` is a complete Krea2 setup: raw model for training, turbo LoRA for generation, feedback node with inpaint correction wired. ComfyUI lists it in the workflow template browser under this node pack; you can also drag the file onto the canvas.
+
+Swap in the files you have:
+
+- `UNETLoader` loads `krea2_raw_int8_convrot.safetensors`, a locally converted int8 copy of the raw (non-turbo) Krea2 model. Use your own raw Krea2 checkpoint.
+- `LoraLoaderBypassModelOnly` loads the Krea2 turbo LoRA (`krea2_turbo_lora_rank_64_bf16.safetensors`). Remove it and leave `sampling_model` unconnected if you generate with the raw model.
+- Text encoder and VAE are the Comfy-Org Krea-2 files (download links are embedded in the workflow).
+
+The sample uses `beta` 50, rank 16, 8 steps, and `refine_denoise` 0.7.
+
 ## Nodes and wiring
 
 Both nodes are in the category `learn_from_use`.
