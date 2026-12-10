@@ -31,7 +31,7 @@ It is not a training tool. It is a way to nudge a model toward your taste by usi
 
 ```
 cd ComfyUI/custom_nodes
-git clone https://github.com/<your-account>/comfyui-learn-from-use
+git clone https://github.com/erreth4kbe/comfyui-learn-from-use
 ```
 
 Restart ComfyUI. No extra Python packages are required: the node uses only what ComfyUI already ships (PyTorch, NumPy, Pillow, and ComfyUI's own training helpers from `comfy_extras.nodes_train`). Use a ComfyUI version that includes the LoRA training nodes and the bypass-mode weight adapters.

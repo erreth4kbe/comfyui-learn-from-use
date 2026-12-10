@@ -99,7 +99,8 @@ class LearnFromUse:
                                            "tooltip": "Number of LoRA files to keep (rolling). The oldest are deleted "
                                                       "when a new one is saved. Files of the same session are counted "
                                                       "together even if you change the name prefix. 0 = keep all."}),
-                "storage_dir": ("STRING", {"default": S.default_root_dir(),
+                # empty default: an absolute default would be saved into (and shared with) every workflow
+                "storage_dir": ("STRING", {"default": "",
                                            "tooltip": "Folder for LoRA and feedback data (absolute path). The actual "
                                                       "location is <storage_dir>/<session>/. When empty, the default "
                                                       "path (<ComfyUI user>/learn_from_use) is used."}),
