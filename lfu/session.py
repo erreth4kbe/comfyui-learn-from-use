@@ -568,6 +568,22 @@ class Session:
                     self.index[i]["margin"] = float(m)
             self._write_index()
 
+    # index[id]["n_trained"] = number of runs that actually trained the sample (absent: rated before this existed)
+    def get_train_counts(self, ids):
+        with self.lock:
+            return {i: self.index.get(i, {}).get("n_trained") for i in ids}
+
+    def add_train_counts(self, new_ids, trained_ids):
+        """Start counting `new_ids` at 0, then add one run to every counted sample in `trained_ids`."""
+        with self.lock:
+            for i in new_ids:
+                if i in self.index:
+                    self.index[i].setdefault("n_trained", 0)
+            for i in trained_ids:
+                if "n_trained" in self.index.get(i, {}):
+                    self.index[i]["n_trained"] += 1
+            self._write_index()
+
     def mark_trained(self, ids, extra=None):
         with self.lock:
             for i in ids:

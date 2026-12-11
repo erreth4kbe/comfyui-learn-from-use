@@ -828,7 +828,8 @@ def _resize_latent(lat, target_px, ratio, multiple=2):
 
 REPLAY_SOLVED_MARGIN = 1.0   # smoothed margin above which a sample counts as already learned (beta 50: ~2% error change)
 REPLAY_SOLVED_WEIGHT = 0.1   # relative replay pick weight of already learned samples (unscored samples: 1.0)
-REPLAY_AGE_SCALE = 10.0     # replay weight 1 / (1 + rank / this), rank 0 = newest: return interval linear in rank
+REPLAY_FRESH_BOOST = 9.0    # extra replay weight of a never-trained sample, on top of the pool floor of 1
+REPLAY_FRESH_HALF = 2.0     # that extra weight halves every this many runs that trained the sample
 MARGIN_TAIL = 3              # a run's margin = mean of its last N rewards (one reward = one random sigma -> noisy)
 MARGIN_EMA = 0.5             # stored margin = this * previous + (1 - this) * the run's margin, starting from 0
 
@@ -879,19 +880,23 @@ def _smooth_margin(prev, run_margin):
     return MARGIN_EMA * (prev or 0.0) + (1.0 - MARGIN_EMA) * run_margin
 
 
-def _pick_replay(old, n, margins):
+def _replay_weight(count, margin):
+    """`count` = runs that actually trained the sample; None (rated before counts existed) = boost used up."""
+    w = 1.0
+    if count is not None:
+        w += REPLAY_FRESH_BOOST * 0.5 ** (count / REPLAY_FRESH_HALF)
+    if _is_solved(margin):
+        w *= REPLAY_SOLVED_WEIGHT
+    return w
+
+
+def _pick_replay(old, n, margins, counts):
     """Weighted sampling without replacement (the n smallest exponential arrival times, rate = weight).
-    `old` must be newest first. Weight 1 / (1 + rank / REPLAY_AGE_SCALE): a sample's expected return interval
-    grows linearly with the number of newer samples. Samples the LoRA already satisfies are picked less often
-    still (sft has no rewards -> only the age weight applies)."""
+    Little-trained samples are favoured; the boost fades as a sample gets trained, so picks drift towards the
+    whole pool on their own (also in sft, which has no margins, and in forced runs without new feedback)."""
     if n <= 0 or not old:
         return []
-    keys = {}
-    for rank, i in enumerate(old):
-        w = 1.0 / (1.0 + rank / REPLAY_AGE_SCALE)
-        if _is_solved(margins.get(i)):
-            w *= REPLAY_SOLVED_WEIGHT
-        keys[i] = random.expovariate(w)
+    keys = {i: random.expovariate(_replay_weight(counts.get(i), margins.get(i))) for i in old}
     return sorted(old, key=keys.get)[:n]
 
 
@@ -922,7 +927,8 @@ def train(model, session, *, train_steps, learning_rate, rank, loss_mode, beta, 
         n_replay = max(n_replay, 1)   # forced run without new feedback: at least one old sample
     margins = session.get_margins(old)
     old = session.newest_first(old)
-    replay_ids = _pick_replay(old, n_replay, margins)
+    counts = session.get_train_counts(old)
+    replay_ids = _pick_replay(old, n_replay, margins, counts)
     n_replay_recent = len(set(replay_ids) & set(old[:20]))   # stats only
     n_replay_solved = sum(1 for i in replay_ids if _is_solved(margins.get(i)))
     ids = train_new + replay_ids
@@ -1143,6 +1149,8 @@ def train(model, session, *, train_steps, learning_rate, rank, loss_mode, beta, 
                                             sign.get(kind_of.get(i), 1.0) * sum(tail) / len(tail))
     if new_margins:
         session.store_margins(new_margins)
+    # samples picked but never reached by a step stay uncounted (a new one gets 0 = full replay boost)
+    session.add_train_counts(train_new, sampler.stats)
     # solved share of ALL trained samples of the session (a run's own samples would under-report it: replay
     # avoids solved ones); samples without a margin yet count as not solved
     pool = list(dict.fromkeys(old + train_new))
