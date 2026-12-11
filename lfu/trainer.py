@@ -334,10 +334,10 @@ class LFUTrainSampler(TrainSampler):
         self.must_idx = must_idx  # dataset indices of not-yet-trained items (always preferred)
         self.w_like = float(w_like)          # KTO class weights (majority class down-weighted)
         self.w_dislike = float(w_dislike)
-        self.anchor_weight = float(anchor_weight)   # outside-mask prior preservation (masked single kto items)
+        self.anchor_weight = float(anchor_weight)   # outside-mask prior preservation (masked kto items)
         self.stats = {}           # id -> [(e_theta, e_ref|None), ...]
         self.r_log = {}           # id -> [r, ...] (kto singles: reward; pairs: DPO margin)
-        self.anchor_log = {}      # id -> [anchor, ...] (masked kto singles)
+        self.anchor_log = {}      # id -> [anchor, ...] (masked kto items)
         self.anchor_vals = []
         self.sat_n = 0            # single kto loss terms with |r - z| > 5 / all single kto loss terms
         self.sat_total = 0
@@ -376,8 +376,7 @@ class LFUTrainSampler(TrainSampler):
         return sigma, random.getrandbits(31), None
 
     def _anchor_on(self, idx):
-        return (self.mode == "kto" and self.anchor_weight > 0 and self.kinds[idx] != "pair"
-                and self.masks[idx] is not None)
+        return self.mode == "kto" and self.anchor_weight > 0 and self.masks[idx] is not None
 
     @staticmethod
     def _cache_add(entries, item):
@@ -514,7 +513,7 @@ class LFUTrainSampler(TrainSampler):
         return num / den
 
     def _anchor_bases(self, model_wrap, xt, sigmas, cond, s_idx, extra_args, dataset_size):
-        """Detached predictions of the start-of-run LoRA for the anchored singles -> {batch position: pred}.
+        """Detached predictions of the start-of-run LoRA for the anchored items -> {position in s_idx: pred}.
         Empty on the first step of a run: the LoRA still equals its start, so the anchor and its gradient are 0."""
         pos = [k for k, idx in enumerate(s_idx) if self._anchor_on(idx)]
         if not pos or not self._params_moved or not self.start_params:
@@ -647,6 +646,12 @@ class LFUTrainSampler(TrainSampler):
         self._base_preds = {}
         if single_pos and kto:
             self._base_preds = self._anchor_bases(model_wrap, xt, s_sig, cond, s_idx, extra_args, dataset_size)
+        pair_bases = {}   # position in `pairs` -> start-of-run prediction on the winner's noisy input
+        if pairs and kto:
+            # winner only: outside the mask the winner and the loser are the same image
+            pair_bases = self._anchor_bases(model_wrap, torch.cat([p["xt_w"] for p in pairs]),
+                                            torch.cat([p["sig"] for p in pairs]), cond,
+                                            [p["idx"] for p in pairs], extra_args, dataset_size)
         t1 = self._now()
         self.timing["ref"] += t1 - t0
 
@@ -688,7 +693,7 @@ class LFUTrainSampler(TrainSampler):
                     (e_theta[k].item(), None if e_ref is None else e_ref[k].item())
                 )
 
-        for p in pairs:
+        for j, p in enumerate(pairs):
             idx = p["idx"]
             sig = p["sig"].clone().requires_grad_(True)
             pw = self._predict(model_wrap, p["xt_w"].requires_grad_(True), sig, cond, [idx], extra_args, dataset_size)
@@ -701,7 +706,14 @@ class LFUTrainSampler(TrainSampler):
             el = self._reduce((pl - p["x0_l"]) ** 2, [idx])
             r_pair = self.beta * ((torch.log(p["ew_ref"].clamp_min(1e-8)) - torch.log(ew.clamp_min(1e-8)))
                                   - (torch.log(p["el_ref"].clamp_min(1e-8)) - torch.log(el.clamp_min(1e-8))))
-            parts.append(-F.logsigmoid(r_pair))
+            term = -F.logsigmoid(r_pair)
+            if j in pair_bases:
+                # the DPO term only sees the masked region -> hold the rest of the image in place
+                anc = self._anchor(pw[0], pair_bases[j], p["x0_w"][0], idx)
+                term = term + self.anchor_weight * anc
+                self.anchor_log.setdefault(self.ids[idx], []).append(anc.item())
+                self.anchor_vals.append(anc.item())
+            parts.append(term)
             self.r_log.setdefault(self.ids[idx], []).append(r_pair.item())
             self.stats.setdefault(self.ids[idx], []).append(
                 ((ew - el).item(), (p["ew_ref"] - p["el_ref"]).item())
@@ -814,9 +826,11 @@ def _resize_latent(lat, target_px, ratio, multiple=2):
     return out.reshape(*shp[:-2], nh, nw)
 
 
-REPLAY_SOLVED_MARGIN = 3.0   # signed reward margin above which a sample counts as already learned (sigmoid ~0.95)
-REPLAY_SOLVED_WEIGHT = 0.3   # relative replay pick weight of already learned samples (unscored samples: 1.0)
-MARGIN_TAIL = 3              # margin = mean of the last N rewards of a run (one reward = one random sigma -> noisy)
+REPLAY_SOLVED_MARGIN = 1.0   # smoothed margin above which a sample counts as already learned (beta 50: ~2% error change)
+REPLAY_SOLVED_WEIGHT = 0.1   # relative replay pick weight of already learned samples (unscored samples: 1.0)
+REPLAY_AGE_SCALE = 10.0     # replay weight 1 / (1 + rank / this), rank 0 = newest: return interval linear in rank
+MARGIN_TAIL = 3              # a run's margin = mean of its last N rewards (one reward = one random sigma -> noisy)
+MARGIN_EMA = 0.5             # stored margin = this * previous + (1 - this) * the run's margin, starting from 0
 
 
 def _lora_stats(session, backup):
@@ -860,16 +874,25 @@ def _is_solved(margin):
     return margin is not None and margin > REPLAY_SOLVED_MARGIN
 
 
+def _smooth_margin(prev, run_margin):
+    """EMA over a sample's training runs. Starts from 0 so that one lucky run does not mark it as learned."""
+    return MARGIN_EMA * (prev or 0.0) + (1.0 - MARGIN_EMA) * run_margin
+
+
 def _pick_replay(old, n, margins):
-    """Weighted sampling without replacement (Efraimidis-Spirakis key u^(1/w)): samples the LoRA already
-    satisfies are picked less often, so replay slots go to samples it still gets wrong. sft has no rewards ->
-    every weight is 1.0 -> plain uniform sampling."""
+    """Weighted sampling without replacement (the n smallest exponential arrival times, rate = weight).
+    `old` must be newest first. Weight 1 / (1 + rank / REPLAY_AGE_SCALE): a sample's expected return interval
+    grows linearly with the number of newer samples. Samples the LoRA already satisfies are picked less often
+    still (sft has no rewards -> only the age weight applies)."""
     if n <= 0 or not old:
         return []
-    def key(i):
-        w = REPLAY_SOLVED_WEIGHT if _is_solved(margins.get(i)) else 1.0
-        return random.random() ** (1.0 / w)
-    return sorted(old, key=key, reverse=True)[:n]
+    keys = {}
+    for rank, i in enumerate(old):
+        w = 1.0 / (1.0 + rank / REPLAY_AGE_SCALE)
+        if _is_solved(margins.get(i)):
+            w *= REPLAY_SOLVED_WEIGHT
+        keys[i] = random.expovariate(w)
+    return sorted(old, key=keys.get)[:n]
 
 
 def train(model, session, *, train_steps, learning_rate, rank, loss_mode, beta, replay, force=False,
@@ -898,7 +921,9 @@ def train(model, session, *, train_steps, learning_rate, rank, loss_mode, beta, 
     if not train_new:
         n_replay = max(n_replay, 1)   # forced run without new feedback: at least one old sample
     margins = session.get_margins(old)
+    old = session.newest_first(old)
     replay_ids = _pick_replay(old, n_replay, margins)
+    n_replay_recent = len(set(replay_ids) & set(old[:20]))   # stats only
     n_replay_solved = sum(1 for i in replay_ids if _is_solved(margins.get(i)))
     ids = train_new + replay_ids
     if not ids:
@@ -1110,19 +1135,25 @@ def train(model, session, *, train_steps, learning_rate, rank, loss_mode, beta, 
     }
     sign = {"like": 1.0, "dislike": -1.0, "pair": 1.0}
     new_margins = {}
+    prev_margins = session.get_margins(sampler.r_log)
     for i, rs in sampler.r_log.items():
         tail = rs[-MARGIN_TAIL:]
         if tail:
-            new_margins[i] = sign.get(kind_of.get(i), 1.0) * sum(tail) / len(tail)
+            new_margins[i] = _smooth_margin(prev_margins.get(i),
+                                            sign.get(kind_of.get(i), 1.0) * sum(tail) / len(tail))
     if new_margins:
         session.store_margins(new_margins)
+    # solved share of ALL trained samples of the session (a run's own samples would under-report it: replay
+    # avoids solved ones); samples without a margin yet count as not solved
+    pool = list(dict.fromkeys(old + train_new))
+    n_solved = sum(1 for m in session.get_margins(pool).values() if _is_solved(m))
     session.mark_trained(
         new_ids,
         {"steps": int(train_steps), "mode": loss_mode, "beta": beta, "lr": learning_rate,
          "loss_mean": sum(losses) / len(losses), "kto_z": sampler.z_log[-1] if sampler.z_log else None,
-         "replayed": replay_ids, "replay_solved": n_replay_solved,
-         "solved_frac": (sum(1 for m in new_margins.values() if _is_solved(m)) / len(new_margins)
-                         if new_margins else None),
+         "replayed": replay_ids, "replay_solved": n_replay_solved, "replay_recent": n_replay_recent,
+         "solved_frac": n_solved / len(pool) if new_margins and pool else None,
+         "solved_n": n_solved, "solved_pool": len(pool), "solved_margin": REPLAY_SOLVED_MARGIN,
          "per_sample": per_sample, "seconds": round(time.time() - t0, 2),
          "ref_live": sampler.ref_live, "ref_cached": sampler.ref_cached,
          "ref_invalidated": sampler.ref_invalidated, "forced": bool(force and not train_new),
@@ -1139,7 +1170,6 @@ def train(model, session, *, train_steps, learning_rate, rank, loss_mode, beta, 
                  sampler.ref_live, sampler.ref_cached)
     logging.info("[LFU] timing %s", timing_line)
     if new_margins:
-        logging.info("[LFU] solved_frac %.2f (margin > %.0f, %d samples) | replay %d, of which solved %d",
-                     sum(1 for m in new_margins.values() if _is_solved(m)) / len(new_margins),
-                     REPLAY_SOLVED_MARGIN, len(new_margins), len(replay_ids), n_replay_solved)
+        logging.info("[LFU] solved %d of %d samples (margin > %.1f) | replay %d, of which solved %d, recent %d",
+                     n_solved, len(pool), REPLAY_SOLVED_MARGIN, len(replay_ids), n_replay_solved, n_replay_recent)
     return {"steps": len(losses), "losses": losses, "lora_version": session.lora_version}

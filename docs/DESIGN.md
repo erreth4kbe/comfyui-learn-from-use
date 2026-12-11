@@ -126,11 +126,11 @@ r_pair = beta * [(log ew_ref - log ew) - (log el_ref - log el)]
 L      = -log sigmoid(r_pair)
 ```
 
-This is Diffusion-DPO restricted to the masked region and in log-ratio form. It takes four forwards per step (two ON, two OFF). Pairs do not use the reference cache yet. The same `beta` is shared with KTO.
+This is Diffusion-DPO restricted to the masked region and in log-ratio form. It takes four forwards per step (two ON, two OFF), plus one for the outside-mask anchor. Pairs do not use the reference cache yet. The same `beta` is shared with KTO.
 
 ### Outside-mask anchor
 
-For single samples that have a mask (KTO mode), the outside of the mask must not drift. The anchor is added to the loss with weight `anchor_weight`:
+For samples that have a mask, including correction pairs (KTO mode), the outside of the mask must not drift. The anchor is added to the loss with weight `anchor_weight`:
 
 ```
 anchor = sum((1 - M) * (pred_lora - pred_start)^2) / sum((1 - M) * (pred_start - x0)^2)
@@ -141,6 +141,8 @@ where `pred_start` is the prediction of the LoRA as it was at the start of this 
 The base is the LoRA at run start, not LoRA-off. With LoRA-off as base, the anchor keeps pulling already-learned improvements outside the mask back toward the original model. The cost is that small allowed drifts can accumulate across runs, whereas a LoRA-off base would bound the total drift. On the first step of a run the LoRA equals its start, so the anchor and its gradient are zero and the forward is skipped. Because weights are swapped in place, the multires path must stay at batch size 1.
 
 Note that the KTO reward still uses LoRA-off as its reference. Only the anchor uses the run-start LoRA.
+
+For a pair, the anchor uses the winner's noisy input only, because the winner and the loser are the same image outside the mask. Logs from before pairs were anchored count only single samples in `anchor_mean`.
 
 ## 5. Reference error cache
 
@@ -162,14 +164,16 @@ ComfyUI's `TrainLoraNode` clones the model with `force_deepcopy=True`, copying a
 
 ## 8. Replay selection
 
-Each run trains the new samples plus `replay` older ones. Selection is weighted, without replacement (Efraimidis-Spirakis key `u^(1/w)`):
+Each run trains the new samples plus `replay` older ones. Selection is weighted, without replacement:
 
-- For each trained sample the run stores a signed margin: the mean of the last 3 rewards, with sign `+` for likes and pairs and `-` for dislikes (one reward comes from one random `sigma`, hence the mean).
-- A sample with margin above 3 counts as solved (sigmoid about 0.95; gradient near zero) and gets weight 0.3. Samples with no score (old, or SFT) get weight 1.0.
+- For each trained sample the run computes a signed margin: the mean of the last 3 rewards, with sign `+` for likes and pairs and `-` for dislikes (one reward comes from one random `sigma`, hence the mean). The stored value is a moving average over the sample's runs (`0.5 * previous + 0.5 * run`, starting from 0), so one lucky run does not mark it as learned.
+- A sample with margin above 1 counts as solved (at `beta` 50, about a 2% error change) and gets weight 0.1. The first version used 3 and 0.3, which almost no sample reached at `beta` 50. Samples with no score (old, or SFT) get weight 1.0.
 
-This puts replay slots on samples the LoRA still gets wrong. Samples are not evicted by this rule, and solved ones still return occasionally, which refreshes their margin and keeps some protection against forgetting. The run log records `replay_solved` and `solved_frac`.
+This puts replay slots on samples the LoRA still gets wrong. Samples are not evicted by this rule, and solved ones still return occasionally, which refreshes their margin and keeps some protection against forgetting. The run log records `replay_solved` and `solved_frac`, the solved share of all trained samples in the session (before 2026-12-11: of that run's samples).
 
-**Age decay was deliberately rejected.** Weighting by age would let the model follow changing taste automatically, but the design decision is that a change of taste means starting a new session. Automatic detection of contradictions in random everyday use is not trustworthy, so no steering of a running session is offered.
+The weight above is multiplied by `1 / (1 + rank / 10)`, where rank 0 is the most recently rated trained sample. A sample's expected return interval therefore grows linearly with the number of newer samples. With 245 samples and `replay` 4, none solved, the newest returns about every 8 runs, the 20th every 24 and the oldest every 200. With uniform weights every sample returned only about once in 60 runs, so a fresh correction was trained in its first run and then almost never again. Rank counts samples rather than time, so pauses in use change nothing, and no sample is ever excluded. The run record includes `replay_recent` (picks among the newest 20).
+
+**Age decay as a way to follow changing taste was deliberately rejected.** The rank weight above only speeds up the learning of new feedback. A decay strong enough to forget old samples would let the model follow changing taste automatically, but the design decision is that a change of taste means starting a new session. Automatic detection of contradictions in random everyday use is not trustworthy, so no steering of a running session is offered.
 
 ## 9. Checkpointing and VRAM notes
 

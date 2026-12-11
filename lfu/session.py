@@ -515,6 +515,11 @@ class Session:
             return [i for i, m in self.index.items()
                     if m.get("trained") and (labels is None or m["label"] in labels)]
 
+    def newest_first(self, ids):
+        """`ids` sorted by rating time, newest first."""
+        with self.lock:
+            return sorted(ids, key=lambda i: self.index[i].get("ts", 0.0), reverse=True)
+
     def label_of(self, sample_id):
         with self.lock:
             return self.index[sample_id]["label"]
@@ -550,7 +555,7 @@ class Session:
                     self.index[i]["ref_cache_res"] = res_key
             self._write_index()
 
-    # index[id]["margin"] = signed reward margin from the sample's latest training run
+    # index[id]["margin"] = signed reward margin, smoothed over the sample's training runs (trainer._smooth_margin)
     # (positive = label already satisfied; kto like: r, dislike: -r, pair: DPO margin). Used to pick replay.
     def get_margins(self, ids):
         with self.lock:
