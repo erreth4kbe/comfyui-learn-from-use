@@ -1,15 +1,15 @@
 {
-  "id": "e5d7ef69-6d1a-45a0-a8f0-549d4323c62a",
+  "id": "94776c81-fd90-48c4-846d-8b44dc07d000",
   "revision": 0,
-  "last_node_id": 333,
-  "last_link_id": 990,
+  "last_node_id": 341,
+  "last_link_id": 1023,
   "nodes": [
     {
       "id": 184,
       "type": "CLIPLoader",
       "pos": [
-        1870.1884238861285,
-        973.2914956696975
+        1896.5349290810593,
+        1207.814978579854
       ],
       "size": [
         446.1618103898618,
@@ -37,7 +37,8 @@
           "type": "CLIP",
           "links": [
             830,
-            949
+            949,
+            996
           ]
         }
       ],
@@ -56,8 +57,8 @@
       "id": 185,
       "type": "VAELoader",
       "pos": [
-        1868.2693290810594,
-        1175.6345012903478
+        1894.6158342759902,
+        1410.1579842005042
       ],
       "size": [
         449.9999999999999,
@@ -100,8 +101,8 @@
       "id": 190,
       "type": "VAEDecode",
       "pos": [
-        3170.3439052973054,
-        791.5885242287347
+        3242.3661397125115,
+        1351.2667412778142
       ],
       "size": [
         270.00000000000017,
@@ -144,8 +145,8 @@
       "id": 191,
       "type": "CLIPTextEncode",
       "pos": [
-        2353.3272406268225,
-        791.5885242287347
+        2383.0000880293564,
+        1036.432024228735
       ],
       "size": [
         476.9008415789568,
@@ -172,72 +173,33 @@
           "type": "CONDITIONING",
           "slot_index": 0,
           "links": [
-            534,
             933,
             987
           ]
         }
       ],
       "widgets_values": [
-        ""
+        "a man in cap"
       ],
       "widgets_values_named": {
-        "text": ""
+        "text": "a man in cap"
       },
       "color": "#232",
       "bgcolor": "#353"
     },
     {
-      "id": 192,
-      "type": "ConditioningZeroOut",
-      "pos": [
-        2518.9335535209116,
-        1337.2214959866822
-      ],
-      "size": [
-        225,
-        34
-      ],
-      "flags": {
-        "collapsed": false
-      },
-      "order": 7,
-      "mode": 0,
-      "properties": {
-        "Node name for S&R": "ConditioningZeroOut",
-        "cnr_id": "comfy-core",
-        "ver": "0.25.0"
-      },
-      "inputs": [
-        {
-          "name": "conditioning",
-          "type": "CONDITIONING",
-          "link": 534
-        }
-      ],
-      "outputs": [
-        {
-          "name": "CONDITIONING",
-          "type": "CONDITIONING",
-          "links": [
-            986
-          ]
-        }
-      ]
-    },
-    {
       "id": 194,
       "type": "EmptyLatentImage",
       "pos": [
-        2168.6014413009857,
-        1327.9775078281302
+        2196.8670413009854,
+        1572.8210078281304
       ],
       "size": [
         320,
         170
       ],
       "flags": {},
-      "order": 5,
+      "order": 6,
       "mode": 0,
       "properties": {
         "Node name for S&R": "EmptyLatentImage",
@@ -268,7 +230,7 @@
           "type": "LATENT",
           "slot_index": 0,
           "links": [
-            985
+            1004
           ]
         }
       ],
@@ -287,8 +249,8 @@
       "id": 195,
       "type": "ResolutionSelector",
       "pos": [
-        1868.2693290810594,
-        1327.9775078281302
+        1896.5349290810593,
+        1572.8210078281304
       ],
       "size": [
         270,
@@ -334,8 +296,8 @@
       "id": 196,
       "type": "UNETLoader",
       "pos": [
-        1383.2114175352963,
-        791.5885242287347
+        1411.0293175352963,
+        1036.432024228735
       ],
       "size": [
         450,
@@ -356,8 +318,8 @@
           "name": "MODEL",
           "type": "MODEL",
           "links": [
-            940,
-            947
+            947,
+            1019
           ]
         }
       ],
@@ -373,112 +335,15 @@
       "bgcolor": "#533"
     },
     {
-      "id": 309,
-      "type": "LearnFromUse",
-      "pos": [
-        2865.2859937515423,
-        791.5885242287347
-      ],
-      "size": [
-        270,
-        434
-      ],
-      "flags": {},
-      "order": 8,
-      "mode": 0,
-      "properties": {
-        "Node name for S&R": "LearnFromUse"
-      },
-      "inputs": [
-        {
-          "color_off": "#B39DDB",
-          "color_on": "#B39DDB",
-          "name": "model",
-          "type": "MODEL",
-          "link": 940
-        },
-        {
-          "color_off": "#B39DDB",
-          "color_on": "#B39DDB",
-          "name": "sampling_model",
-          "shape": 7,
-          "type": "MODEL",
-          "link": 984
-        }
-      ],
-      "outputs": [
-        {
-          "color_off": "#B39DDB",
-          "color_on": "#B39DDB",
-          "name": "model",
-          "type": "MODEL",
-          "links": [
-            945,
-            988
-          ]
-        },
-        {
-          "color_off": "#4DB6AC",
-          "color_on": "#4DB6AC",
-          "name": "session",
-          "type": "LFU_SESSION",
-          "links": [
-            928
-          ]
-        },
-        {
-          "color_off": "#B39DDB",
-          "color_on": "#B39DDB",
-          "name": "model_without_lora",
-          "type": "MODEL",
-          "links": []
-        }
-      ],
-      "widgets_values": [
-        "default",
-        true,
-        1,
-        10,
-        0.0003,
-        16,
-        "sft",
-        50,
-        4,
-        false,
-        512,
-        "lfu",
-        99,
-        "",
-        1
-      ],
-      "widgets_values_named": {
-        "session": "default",
-        "enabled": true,
-        "strength": 1,
-        "train_steps": 4,
-        "learning_rate": 0.0001,
-        "rank": 16,
-        "loss_mode": "kto",
-        "beta": 50,
-        "replay": 4,
-        "force_train": false,
-        "train_resolution": 512,
-        "lora_name": "lfu",
-        "keep_snapshots": 99,
-        "storage_dir": "",
-        "anchor_weight": 1
-      }
-    },
-    {
       "id": 310,
       "type": "LearnFromUseFeedback",
       "pos": [
-        3475.4018168430684,
-        791.5885242287347
+        3546.661751258275,
+        1036.432024228735
       ],
       "size": [
-        816.2232393798829,
-        1456.4525757399974
+        788.261678466797,
+        973.2693582763673
       ],
       "flags": {},
       "order": 11,
@@ -493,7 +358,7 @@
           "name": "session",
           "shape": 7,
           "type": "LFU_SESSION",
-          "link": 928
+          "link": 1023
         },
         {
           "color_off": "#64B5F6",
@@ -525,7 +390,7 @@
           "name": "model",
           "shape": 7,
           "type": "MODEL",
-          "link": 945
+          "link": 1022
         },
         {
           "color_off": "#FF6E6E",
@@ -550,7 +415,7 @@
         8,
         "euler",
         "simple",
-        0.75,
+        0.6000000000000001,
         16,
         ""
       ],
@@ -559,7 +424,7 @@
         "refine_steps": 8,
         "refine_sampler": "euler",
         "refine_scheduler": "simple",
-        "refine_denoise": 0.75,
+        "refine_denoise": 0.6000000000000001,
         "grow_mask": 16,
         "lfu_panel": ""
       }
@@ -568,15 +433,15 @@
       "id": 314,
       "type": "LoraLoaderBypassModelOnly",
       "pos": [
-        1870.1884238861285,
-        791.5885242287347
+        1898.9337975873952,
+        1036.432024228735
       ],
       "size": [
         446.16181038986184,
         119.35996582031254
       ],
       "flags": {},
-      "order": 6,
+      "order": 7,
       "mode": 0,
       "properties": {
         "Node name for S&R": "LoraLoaderBypassModelOnly"
@@ -593,7 +458,7 @@
           "name": "MODEL",
           "type": "MODEL",
           "links": [
-            984
+            1020
           ]
         }
       ],
@@ -610,8 +475,8 @@
       "id": 333,
       "type": "KSampler",
       "pos": [
-        3170.3439052973054,
-        959.9241515273776
+        3242.3661397125115,
+        1036.432024228735
       ],
       "size": [
         270,
@@ -627,7 +492,7 @@
         {
           "name": "model",
           "type": "MODEL",
-          "link": 988
+          "link": 1021
         },
         {
           "name": "positive",
@@ -637,12 +502,12 @@
         {
           "name": "negative",
           "type": "CONDITIONING",
-          "link": 986
+          "link": 997
         },
         {
           "name": "latent_image",
           "type": "LATENT",
-          "link": 985
+          "link": 1004
         }
       ],
       "outputs": [
@@ -656,8 +521,8 @@
         }
       ],
       "widgets_values": [
-        0,
-        "randomize",
+        42,
+        "fixed",
         8,
         1,
         "euler",
@@ -665,13 +530,169 @@
         1
       ],
       "widgets_values_named": {
-        "seed": 0,
-        "control_after_generate": "randomize",
+        "seed": 42,
+        "control_after_generate": "fixed",
         "steps": 8,
         "cfg": 1,
         "sampler_name": "euler",
         "scheduler": "simple",
         "denoise": 1
+      }
+    },
+    {
+      "id": 337,
+      "type": "Krea2EditGroundedEncode",
+      "pos": [
+        2631.771834803245,
+        1572.8210078281304
+      ],
+      "size": [
+        225,
+        74
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 5,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "Krea2EditGroundedEncode"
+      },
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 996
+        },
+        {
+          "name": "image",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "name": "image_b",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "links": [
+            997
+          ]
+        }
+      ],
+      "title": "negative (leave empty)",
+      "widgets_values": [
+        "",
+        768,
+        ""
+      ],
+      "widgets_values_named": {
+        "prompt": "",
+        "grounding_px": 768,
+        "system_prompt": ""
+      }
+    },
+    {
+      "id": 341,
+      "type": "LearnFromUse",
+      "pos": [
+        2897.8054096604124,
+        1036.432024228735
+      ],
+      "size": [
+        306.65625,
+        434
+      ],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "LearnFromUse"
+      },
+      "inputs": [
+        {
+          "color_off": "#B39DDB",
+          "color_on": "#B39DDB",
+          "name": "model",
+          "type": "MODEL",
+          "link": 1019
+        },
+        {
+          "color_off": "#B39DDB",
+          "color_on": "#B39DDB",
+          "name": "sampling_model",
+          "shape": 7,
+          "type": "MODEL",
+          "link": 1020
+        }
+      ],
+      "outputs": [
+        {
+          "color_off": "#B39DDB",
+          "color_on": "#B39DDB",
+          "name": "model",
+          "type": "MODEL",
+          "links": [
+            1021,
+            1022
+          ]
+        },
+        {
+          "color_off": "#4DB6AC",
+          "color_on": "#4DB6AC",
+          "name": "session",
+          "type": "LFU_SESSION",
+          "links": [
+            1023
+          ]
+        },
+        {
+          "color_off": "#B39DDB",
+          "color_on": "#B39DDB",
+          "name": "model_without_lora",
+          "type": "MODEL",
+          "links": null
+        }
+      ],
+      "widgets_values": [
+        "default",
+        true,
+        1,
+        10,
+        0.0003,
+        16,
+        "sft",
+        5,
+        4,
+        false,
+        512,
+        "lfu",
+        5,
+        "",
+        1
+      ],
+      "widgets_values_named": {
+        "session": "default",
+        "enabled": true,
+        "strength": 1,
+        "train_steps": 10,
+        "learning_rate": 0.0003,
+        "rank": 16,
+        "loss_mode": "sft",
+        "beta": 5,
+        "replay": 4,
+        "force_train": false,
+        "train_resolution": 512,
+        "lora_name": "lfu",
+        "keep_snapshots": 5,
+        "storage_dir": "",
+        "anchor_weight": 1
       }
     }
   ],
@@ -683,14 +704,6 @@
       190,
       1,
       "VAE"
-    ],
-    [
-      534,
-      191,
-      0,
-      192,
-      0,
-      "CONDITIONING"
     ],
     [
       536,
@@ -707,22 +720,6 @@
       194,
       1,
       "INT"
-    ],
-    [
-      830,
-      184,
-      0,
-      191,
-      0,
-      "CLIP"
-    ],
-    [
-      928,
-      309,
-      1,
-      310,
-      0,
-      "LFU_SESSION"
     ],
     [
       932,
@@ -749,22 +746,6 @@
       "VAE"
     ],
     [
-      940,
-      196,
-      0,
-      309,
-      0,
-      "MODEL"
-    ],
-    [
-      945,
-      309,
-      0,
-      310,
-      4,
-      "MODEL"
-    ],
-    [
       947,
       196,
       0,
@@ -781,46 +762,6 @@
       "CLIP"
     ],
     [
-      984,
-      314,
-      0,
-      309,
-      1,
-      "MODEL"
-    ],
-    [
-      985,
-      194,
-      0,
-      333,
-      3,
-      "LATENT"
-    ],
-    [
-      986,
-      192,
-      0,
-      333,
-      2,
-      "CONDITIONING"
-    ],
-    [
-      987,
-      191,
-      0,
-      333,
-      1,
-      "CONDITIONING"
-    ],
-    [
-      988,
-      309,
-      0,
-      333,
-      0,
-      "MODEL"
-    ],
-    [
       989,
       333,
       0,
@@ -835,19 +776,102 @@
       190,
       0,
       "LATENT"
+    ],
+    [
+      996,
+      184,
+      0,
+      337,
+      0,
+      "CLIP"
+    ],
+    [
+      830,
+      184,
+      0,
+      191,
+      0,
+      "CLIP"
+    ],
+    [
+      987,
+      191,
+      0,
+      333,
+      1,
+      "CONDITIONING"
+    ],
+    [
+      997,
+      337,
+      0,
+      333,
+      2,
+      "CONDITIONING"
+    ],
+    [
+      1004,
+      194,
+      0,
+      333,
+      3,
+      "LATENT"
+    ],
+    [
+      1019,
+      196,
+      0,
+      341,
+      0,
+      "MODEL"
+    ],
+    [
+      1020,
+      314,
+      0,
+      341,
+      1,
+      "MODEL"
+    ],
+    [
+      1021,
+      341,
+      0,
+      333,
+      0,
+      "MODEL"
+    ],
+    [
+      1022,
+      341,
+      0,
+      310,
+      4,
+      "MODEL"
+    ],
+    [
+      1023,
+      341,
+      1,
+      310,
+      0,
+      "LFU_SESSION"
     ]
   ],
   "groups": [],
   "config": {},
   "extra": {
     "ds": {
-      "scale": 0.8264462809917354,
+      "scale": 0.6209213230591556,
       "offset": [
-        -1342.751418842913,
-        -406.5019201224185
+        -1328.7222291380256,
+        -262.4059627963436
       ]
     },
-    "frontendVersion": "1.61.16"
+    "frontendVersion": "1.61.16",
+    "comfyui_mcp": {
+      "workflow_uuid": "cf9566bd-f994-4a76-9f21-bf3f1ac71f1b"
+    }
   },
   "version": 0.4
 }

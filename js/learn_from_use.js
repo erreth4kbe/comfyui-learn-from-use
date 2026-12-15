@@ -426,10 +426,9 @@ function ensurePanel(node) {
     return state;
 }
 
-// The Dislike button is hidden: in tests (2026-12) a dislike alone barely changed the LoRA, since it does not say
-// what to draw instead. The "worse" side lives on inside correction pairs (the original image). Old dislikes and the
-// kto loss mode keep working on the server.
-const SHOW_DISLIKE = false;
+// Dislike = record only in sft (the default): stored with its mask, not trained. In tests (2026-12) training on
+// dislikes damaged the image or got in the way of the likes; the kto loss mode still trains them.
+const SHOW_DISLIKE = true;
 const LIKE_RADIUS = SHOW_DISLIKE ? "6px 0 0 6px" : "6px";
 
 // Empty card shown before the first execution so the controls are discoverable.

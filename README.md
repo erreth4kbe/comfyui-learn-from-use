@@ -17,11 +17,11 @@ It is not a training tool. It is a way to nudge a model toward your taste by usi
 - **Immediate submit.** Clicking Like submits at once. Clicking it again cancels the submission (until the sample has been trained).
 - **Mask editing until trained.** You can change the mask of a submitted sample while it is still waiting to be trained. An empty mask means the whole image.
 - **Inpaint correction to correction pair.** Paint a mask, generate a corrected candidate, confirm it: the corrected image is learned in the masked region, most strongly where it really differs from the original.
-- **No Dislike button.** In tests a dislike alone barely changed the model, since it does not say what to draw instead. Make a correction pair instead.
+- **Dislike = record only.** In the default `sft` mode a dislike is stored with its mask but not trained: in tests, training on dislikes either damaged the image or got in the way of the likes, since a dislike does not say what to draw instead. To fix a flaw, make a correction pair.
 - **Self-limiting training.** Each sample is drawn into training only up to a fixed number of times over all runs (a correction pair about 10 steps, a like about 25), then kept on record only.
 - **Sharp training targets.** With a VAE connected to the feedback node, each image is shrunk to the training resolution and encoded again (shrinking the latent itself blurs the target and the LoRA learns the blur).
 - **Replay with priority.** Each run mixes in older samples; little-trained ones are picked more often.
-- **Two objectives.** `sft` (default) learns the liked or corrected image. `kto` (experimental) trains pairs as region Diffusion-DPO and also trains dislikes from older sessions.
+- **Two objectives.** `sft` (default) learns the liked or corrected image. `kto` (experimental) trains likes and dislikes with KTO and pairs as region Diffusion-DPO.
 - **Raw-model / turbo-model split.** Train against the raw model and generate on a speed-up (turbo) variant.
 - **A/B output.** A third output, `model_without_lora`, is the generation model with the learned LoRA switched off, for side-by-side comparison.
 - **Rolling LoRA snapshots** saved in the standard ComfyUI LoRA format, loadable with a normal LoRA loader.
@@ -98,10 +98,6 @@ An output node. It shows the generated images, registers each one as a pending s
 | `grow_mask` (optional) | Pixels by which the mask is expanded before inpainting (default 16). |
 
 The inputs are optional so that an unconnected feedback node does not break validation of the whole workflow; unconnected required inputs simply skip sample registration for that run.
-
-### Learn From Use (Upgrade Samples) (`LearnFromUseUpgradeSamples`)
-
-A one-off maintenance node for sessions made before samples were shrunk with the VAE (or made without a VAE on the feedback node). Add it to an empty workflow, connect your VAE, enter the session name (and `storage_dir` and `train_resolution` if you changed them), and queue once. Every stored sample, and both halves of each correction pair, is decoded, shrunk as an image and encoded again; the node shows how many were converted. Samples that are already converted are skipped. Unconverted samples still train, but on a blurred target.
 
 ### Wiring
 

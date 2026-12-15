@@ -115,7 +115,9 @@ Saturation: a loss term counts as saturated when `|r - z| > 5`, where the sigmoi
 
 ### SFT
 
-Likes only. The loss is the masked x0-MSE `e_lora` of liked samples. Dislikes are consumed without training. Pairs contribute only the corrected image.
+Likes and pairs: the masked x0-MSE `e_lora` of the liked or corrected image (pairs contribute only the corrected image).
+
+Dislikes are stored with their mask but not trained (consumed by the next run). Tests (2026-12, door colour, 8 masked dislikes, with and without 8 likes) with the KTO undesirable term inside sft found no setting that helped: beta 5 damaged the texture of the disliked region before changing what was drawn; beta 50 stayed clean but, mixed with likes, largely erased what the likes taught (also at 0.1 weight, which brought the damage back); training dislikes only at high noise damaged more. Presumably a target-less push both finds noise as the easiest way up and, sharing the optimizer with the likes, takes over AdamW's step normalisation.
 
 ### Region DPO for correction pairs
 

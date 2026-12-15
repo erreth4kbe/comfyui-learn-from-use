@@ -20,7 +20,7 @@
         "tooltip": "Only used when the session is first created."
       },
       "loss_mode": {
-        "tooltip": "kto: likes + dislikes. sft: likes only."
+        "tooltip": "sft: likes and pairs are learned, dislikes are recorded only. kto: likes + dislikes with KTO, pairs with DPO."
       },
       "beta": {
         "tooltip": "KTO/DPO beta. r = beta * log(e_ref / e_lora), where e is the relative error (scale-independent). Units differ from the definition before 2026-12-10 (absolute error difference, 1000). The measured log ratio is about 0.005, so 5 is a weak signal - tune 50-100 while watching the report's saturated ratio (keep it below 30%)."

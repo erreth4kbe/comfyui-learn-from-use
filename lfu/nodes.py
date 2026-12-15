@@ -73,11 +73,13 @@ class LearnFromUse:
                                                "tooltip": "sft (recommended): learns from correction pairs (the "
                                                           "corrected image only) and likes. Paint a mask over the "
                                                           "part you liked - a like without a mask also copies "
-                                                          "unrelated details. There is no Dislike button: in tests a "
-                                                          "dislike alone barely changed anything, because it does not "
-                                                          "say what to draw instead - make a correction pair instead. "
-                                                          "kto (experimental): trains pairs as Diffusion-DPO (winner "
-                                                          "vs. loser) and dislikes from older sessions."}),
+                                                          "unrelated details. Dislikes are recorded with their mask "
+                                                          "but not trained: in tests (2026-12) training on them "
+                                                          "damaged the image or got in the way of the likes, since a "
+                                                          "dislike does not say what to draw instead - make a "
+                                                          "correction pair to fix a flaw. kto (experimental): trains "
+                                                          "likes and dislikes with KTO and pairs as Diffusion-DPO "
+                                                          "(winner vs. loser)."}),
                 "beta": ("FLOAT", {"default": 5.0, "min": 0.1, "max": 500.0, "step": 0.1,
                                    "tooltip": "KTO/DPO beta. r = beta * log(e_ref / e_lora), where e is the relative error "
                                               "(scale-independent). Units differ from the definition before "
@@ -349,74 +351,6 @@ class LearnFromUseFeedback:
                                                          "origin": origin, "with_prompt": with_prompt}}]}}
 
 
-class LearnFromUseUpgradeSamples:
-    """One-off maintenance: give samples stored by older versions (or without a VAE) a sharp shrunk latent."""
-
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "session": ("STRING", {"default": "default", "tooltip": "Session whose samples are converted."}),
-                "vae": ("VAE", {"tooltip": "The VAE the samples were generated with."}),
-                "train_resolution": ("INT", {"default": 512, "min": 64, "max": 2048, "step": 64,
-                                             "tooltip": "Same value as train_resolution of the Learn From Use node."}),
-            },
-            "optional": {
-                "storage_dir": ("STRING", {"default": "", "tooltip": "Same as on the Learn From Use node (empty = "
-                                                                       "default folder)."}),
-            },
-        }
-
-    RETURN_TYPES = ()
-    FUNCTION = "upgrade"
-    OUTPUT_NODE = True
-    CATEGORY = "learn_from_use"
-    DESCRIPTION = ("Run once on a session made before samples were shrunk with the VAE: every stored sample (and both "
-                   "halves of each correction pair) is decoded, shrunk to train_resolution as an image and encoded "
-                   "again. Without this, such samples are shrunk as latents, which blurs the training target. "
-                   "Samples that already have it are skipped. Do not train in the same queue.")
-
-    def upgrade(self, session, vae, train_resolution, storage_dir=""):
-        sess = S.get_session(session, storage_dir or "")
-        res = int(train_resolution)
-        done = skipped = failed = 0
-        folder = sess.samples_dir
-        names = sorted(f for f in os.listdir(folder) if f.endswith(".pt")) if os.path.isdir(folder) else []
-        for fn in names:
-            path = os.path.join(folder, fn)
-            with sess.lock:
-                it = torch.load(path, map_location="cpu", weights_only=False)
-                if it.get("latent_small") is not None and int(it.get("small_res", 0)) == res:
-                    skipped += 1
-                    continue
-                new = {}
-                for key, small_key in (("latent", "latent_small"), ("latent_lose", "latent_lose_small")):
-                    lat = it.get(key)
-                    if lat is None:
-                        continue
-                    img = vae.decode(lat.to(torch.float32))
-                    if img.ndim == 5:   # [B,T,H,W,C] (video VAE) -> [B*T,H,W,C]
-                        img = img.reshape(-1, *img.shape[-3:])
-                    new[small_key], _ = _small_latent(vae, img[:1], lat, res)
-                    if new[small_key] is None:
-                        new = None
-                        break
-                if not new:
-                    failed += 1
-                    continue
-                it.update(new)
-                it["small_res"] = res
-                tmp = path + ".tmp"
-                torch.save(it, tmp)
-                os.replace(tmp, path)
-                done += 1
-        text = f"{sess.name}: {done} samples converted, {skipped} already done, {failed} not converted"
-        if failed:
-            text += " (already at or below train_resolution, or see the log)"
-        logging.info("[LFU] upgrade samples - %s", text)
-        return {"ui": {"text": [text]}}
-
-
 def _is_link(v):
     return isinstance(v, (list, tuple)) and len(v) == 2 and isinstance(v[0], str)
 
@@ -527,10 +461,8 @@ def _grow_mask(mask, grow):
 NODE_CLASS_MAPPINGS = {
     "LearnFromUse": LearnFromUse,
     "LearnFromUseFeedback": LearnFromUseFeedback,
-    "LearnFromUseUpgradeSamples": LearnFromUseUpgradeSamples,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "LearnFromUse": "Learn From Use",
     "LearnFromUseFeedback": "Learn From Use (Feedback)",
-    "LearnFromUseUpgradeSamples": "Learn From Use (Upgrade Samples)",
 }
