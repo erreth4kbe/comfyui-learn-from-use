@@ -2,25 +2,26 @@
 
 Rate images while you generate, and let a LoRA learn from that feedback inside your normal generation loop.
 
-Add two nodes to a workflow. After each generation, click **Like** or **Dislike** on the result (optionally painting a mask over the part you mean). The next time you press Queue, the main node trains the LoRA for a few optimizer steps on that feedback, attaches it to the model, and generates. If an inpaint fixes a flaw, the original and the corrected result are stored as a preference pair, and the LoRA learns the difference in the masked region.
+Add two nodes to a workflow. After each generation, paint a mask over a part you like and click **Like**, or paint over a flaw and let an inpaint fix it. The next time you press Queue, the main node trains the LoRA for a few optimizer steps on that feedback, attaches it to the model, and generates. A confirmed inpaint fix is stored as a correction pair (original = worse, fix = better), and the LoRA learns the fix in the masked region.
+
+The LoRA is meant to work together with your prompt: it makes the model fail less often at things the prompt already asks for. It is deliberately conservative. Each sample is trained only up to a fixed amount, so the LoRA stops changing by itself, and the overall colour or tone of the image is hardly touched (use the prompt for that).
 
 It is not a training tool. It is a way to nudge a model toward your taste by using it.
 
 > **Status: experimental / alpha.**
-> Tested only with Krea2 (int8 checkpoint) on an RTX 5090 (32 GB). Training hyper-parameters (`beta`, learning rate) are still being tuned. Stored data formats may change between versions, so do not rely on old sessions surviving an update.
+> Tested only with Krea2 (int8 checkpoint) on an RTX 5090 (32 GB). The defaults come from tests on a handful of topics (glasses, latte art, door colour); other topics may need other amounts of training. Stored data formats may change between versions, so do not rely on old sessions surviving an update.
 
 ## Features
 
-- **Feedback panel** on the feedback node: one card per generated image, with a brush to paint a mask and Like / Dislike buttons.
-- **Immediate submit.** Clicking Like or Dislike submits at once. Clicking the selected button again cancels the submission (until the sample has been trained).
+- **Feedback panel** on the feedback node: one card per generated image, with a brush to paint a mask and a Like button.
+- **Immediate submit.** Clicking Like submits at once. Clicking it again cancels the submission (until the sample has been trained).
 - **Mask editing until trained.** You can change the mask of a submitted sample while it is still waiting to be trained. An empty mask means the whole image.
-- **Inpaint correction to preference pair.** Paint a mask, generate a corrected candidate, confirm it: the corrected image becomes the preferred sample and the original the rejected one.
-- **Three training objectives.**
-  - KTO (default): learns from single Likes and Dislikes. The reward is a log ratio of reconstruction errors against the LoRA-off model.
-  - SFT: learns from Likes only.
-  - Region DPO: used for correction pairs in `kto` mode (in `sft` mode only the corrected image is used).
-- **Outside-mask anchor.** For masked samples, the area outside the mask is kept close to what the LoRA predicted at the start of the training run, so a local fix does not change the whole image.
-- **Replay with priority.** Each run mixes in older samples. Samples the LoRA already gets right are picked less often.
+- **Inpaint correction to correction pair.** Paint a mask, generate a corrected candidate, confirm it: the corrected image is learned in the masked region, most strongly where it really differs from the original.
+- **No Dislike button.** In tests a dislike alone barely changed the model, since it does not say what to draw instead. Make a correction pair instead.
+- **Self-limiting training.** Each sample is drawn into training only up to a fixed number of times over all runs (a correction pair about 10 steps, a like about 25), then kept on record only.
+- **Sharp training targets.** With a VAE connected to the feedback node, each image is shrunk to the training resolution and encoded again (shrinking the latent itself blurs the target and the LoRA learns the blur).
+- **Replay with priority.** Each run mixes in older samples; little-trained ones are picked more often.
+- **Two objectives.** `sft` (default) learns the liked or corrected image. `kto` (experimental) trains pairs as region Diffusion-DPO and also trains dislikes from older sessions.
 - **Raw-model / turbo-model split.** Train against the raw model and generate on a speed-up (turbo) variant.
 - **A/B output.** A third output, `model_without_lora`, is the generation model with the learned LoRA switched off, for side-by-side comparison.
 - **Rolling LoRA snapshots** saved in the standard ComfyUI LoRA format, loadable with a normal LoRA loader.
@@ -46,11 +47,11 @@ Swap in the files you have:
 - `LoraLoaderBypassModelOnly` loads the Krea2 turbo LoRA (`krea2_turbo_lora_rank_64_bf16.safetensors`). Remove it and leave `sampling_model` unconnected if you generate with the raw model.
 - Text encoder and VAE are the Comfy-Org Krea-2 files (download links are embedded in the workflow).
 
-The sample uses `beta` 50, rank 16, 8 steps, and `refine_denoise` 0.75.
+The sample uses the node defaults (`sft`, 10 training steps, learning rate 3e-4, rank 16), 8 sampling steps, and `refine_denoise` 0.75.
 
 ## Nodes and wiring
 
-Both nodes are in the category `learn_from_use`.
+All nodes are in the category `learn_from_use`.
 
 ### Learn From Use (`LearnFromUse`)
 
@@ -64,19 +65,19 @@ Outputs: `model` (generation model + learned LoRA), `session` (handle for the fe
 | `session` | `default` | Session name. LoRA, samples and logs are stored under this name. |
 | `enabled` | on | Off passes the model through: no LoRA, no training. |
 | `strength` | 1.0 | LoRA strength at generation time. 0 turns the effect off. |
-| `train_steps` | 4 | Optimizer steps per run that has new feedback. |
-| `learning_rate` | 1e-4 | AdamW learning rate. |
-| `rank` | 8 | LoRA rank. Only used when the session is first created. |
-| `loss_mode` | `kto` | `kto` (likes and dislikes) or `sft` (likes only). |
-| `beta` | 5.0 | Scale of the KTO/DPO reward. See [tuning notes](#tuning-notes). |
+| `train_steps` | 10 | Optimizer steps per run that has new feedback. |
+| `learning_rate` | 3e-4 | AdamW learning rate. |
+| `rank` | 16 | LoRA rank. Only used when the session is first created. |
+| `loss_mode` | `sft` | `sft` (likes and correction pairs) or `kto` (experimental, see above). |
+| `beta` | 5.0 | `kto` only: scale of the KTO/DPO reward. See [tuning notes](#tuning-notes). |
 | `replay` | 4 | Older samples mixed into each run. |
 | `sampling_model` (optional) | | Generation model, e.g. raw model + turbo LoRA. If empty, the LoRA is attached to `model`. |
 | `force_train` (optional) | off | Train on every queue even without new feedback (for timing or extra passes). Leave off normally. |
-| `train_resolution` (optional) | 512 | Training resolution by area. Latents are scaled down keeping aspect ratio. 0 = original size. |
+| `train_resolution` (optional) | 512 | Training resolution by area, aspect ratio kept. 0 = original size. Connect a VAE to the feedback node so that samples are shrunk as images (sharp) instead of as latents (blurry). |
 | `lora_name` (optional) | `lfu` | Prefix of snapshot files. |
 | `keep_snapshots` (optional) | 5 | Rolling number of LoRA files kept. 0 keeps all. |
 | `storage_dir` (optional) | `<ComfyUI user>/learn_from_use` | Where session folders are stored. |
-| `anchor_weight` (optional) | 1.0 | Weight of the outside-mask anchor. 0 turns it off. |
+| `anchor_weight` (optional) | 1.0 | `kto` only: keeps the area outside a mask close to the start of the run. 0 turns it off. |
 
 ### Learn From Use (Feedback) (`LearnFromUseFeedback`)
 
@@ -88,7 +89,8 @@ An output node. It shows the generated images, registers each one as a pending s
 | `images` | The decoded images (VAE Decode). |
 | `latent` | The KSampler output latent of the same batch. |
 | `positive` | The same positive CONDITIONING that goes into the KSampler. |
-| `model`, `vae` (optional) | Needed only for inpaint corrections. `model` is the output of `Learn From Use`. |
+| `model` (optional) | Needed for inpaint corrections: the `model` output of `Learn From Use`. |
+| `vae` (optional) | Needed for inpaint corrections, and recommended always: samples are then shrunk to `train_resolution` as images, which keeps the training target sharp. |
 | `clip` (optional) | Needed only if you type a separate correction prompt in the panel. |
 | `refine_settings` (optional) | `follow sampler`: use the steps, sampler and scheduler of the sampler that made the latent. `manual`: use the `refine_*` values below. |
 | `refine_steps`, `refine_sampler`, `refine_scheduler` (optional) | Inpaint settings used by `manual` (and as fallback when the sampler settings cannot be found). |
@@ -96,6 +98,10 @@ An output node. It shows the generated images, registers each one as a pending s
 | `grow_mask` (optional) | Pixels by which the mask is expanded before inpainting (default 16). |
 
 The inputs are optional so that an unconnected feedback node does not break validation of the whole workflow; unconnected required inputs simply skip sample registration for that run.
+
+### Learn From Use (Upgrade Samples) (`LearnFromUseUpgradeSamples`)
+
+A one-off maintenance node for sessions made before samples were shrunk with the VAE (or made without a VAE on the feedback node). Add it to an empty workflow, connect your VAE, enter the session name (and `storage_dir` and `train_resolution` if you changed them), and queue once. Every stored sample, and both halves of each correction pair, is decoded, shrunk as an image and encoded again; the node shows how many were converted. Samples that are already converted are skipped. Unconverted samples still train, but on a blurred target.
 
 ### Wiring
 
@@ -107,7 +113,7 @@ Load Krea2 int8 -> Learn From Use -> KSampler -> VAE Decode -> (Preview/Save)
  positive CONDITIONING ------> Learn From Use (Feedback)
 ```
 
-For inpaint corrections, also connect `Learn From Use.model` to `Feedback.model` and your VAE to `Feedback.vae`.
+Also connect your VAE to `Feedback.vae` (sharp training targets, and needed for inpaint corrections) and `Learn From Use.model` to `Feedback.model` (inpaint corrections).
 
 With a turbo / speed-up LoRA, train on the raw model and generate on the turbo one:
 
@@ -124,12 +130,12 @@ For an A/B check, connect `model_without_lora` to a second KSampler with the sam
 ## Using the feedback panel
 
 1. Queue the workflow. The feedback node shows one card per generated image.
-2. Optionally paint a mask over the part your feedback is about, for example a malformed hand. No mask means the whole image. The brush size is remembered.
-3. Click **Like** or **Dislike**. The feedback is submitted immediately and the card is locked. Click the same button again to cancel, as long as the sample has not been trained yet.
+2. Paint a mask over the part you like, for example the colour of a door. No mask means the whole image, and then the LoRA also copies unrelated details (in tests an unmasked like moved door handles, flower pots and framing along with the door colour). The brush size is remembered.
+3. Click **Like**. The feedback is submitted immediately and the card is locked. Click it again to cancel, as long as the sample has not been trained yet.
 4. You can still edit the mask of a submitted sample until it has been trained.
 5. Queue again. If there is untrained feedback, `Learn From Use` trains for `train_steps` steps first (typically a few seconds to tens of seconds), then generates with the updated LoRA. Without new feedback there is no extra cost.
 
-Images you do not rate are not used for training.
+Images you do not rate are not used for training. A correction pair teaches more per sample than a like: in tests a pair was learned after about 10 training steps, a masked like needed about 25.
 
 ### Inpaint corrections
 
@@ -147,7 +153,7 @@ Open the report in any of these ways:
 - right-click the feedback node and choose "Open training report",
 - browse to `http://<your ComfyUI host:port>/learn_from_use/report` (the port depends on your install, for example 8188 for the portable build, 8000 for Desktop). Add `?session=<name>` to pick a session, and `?lang=ko` or `?lang=en` to force the language.
 
-The page reads the session log only when you open or refresh it. Nothing runs in the background. Charts cover loss, reward by label, saturation and solved fraction, LoRA size and per-run change, the outside-mask anchor, the KTO reference point, accumulated feedback, and run time. Dotted vertical lines mark changes of settings.
+The page reads the session log only when you open or refresh it. Several charts (rewards, saturation, the anchor, the KTO reference point) only have data in `kto` mode. Nothing runs in the background. Charts cover loss, reward by label, saturation and solved fraction, LoRA size and per-run change, the outside-mask anchor, the KTO reference point, accumulated feedback, and run time. Dotted vertical lines mark changes of settings.
 
 How to read the key ones:
 
@@ -159,12 +165,13 @@ How to read the key ones:
 
 ## Tuning notes
 
-- **`beta`.** The reward is `r = beta * log(e_ref / e_lora)`, where `e` is the masked reconstruction error. Observed log ratios per run are small (about 0.005), so `beta` 5 gives almost no signal. Try 50 to 100 and watch the saturated fraction. Very large values (over 300 triggers a warning) saturate the sigmoids.
+- **Amount of training.** Training happens only when new feedback arrives (`train_steps` per run, shared with `replay` older samples), and each sample stops after its cap. A few likes alone are therefore learned only weakly; the effect builds up as feedback accumulates.
+- **`beta`** (`kto` only). The reward is `r = beta * log(e_ref / e_lora)`, where `e` is the masked reconstruction error. Observed log ratios per run are small (about 0.005), so `beta` 5 gives almost no signal. Try 50 to 100 and watch the saturated fraction. Very large values (over 300 triggers a warning) saturate the sigmoids.
 - **Learning rate.** For broad, slowly learned things such as anatomy, use a low rate and many runs rather than a high rate.
 - **`replay`.** More replay protects older feedback from being forgotten at the cost of step time.
 - **`train_resolution`.** 512 is fast but weak on fine detail. 0 trains at the original size at higher cost.
 - **`rank`.** Fixed when the session is created. Start a new session to change it.
-- **`anchor_weight`.** Raise it if local fixes spread to the rest of the image. Set 0 to disable.
+- **`anchor_weight`** (`kto` only). Raise it if local fixes spread to the rest of the image. Set 0 to disable.
 - **`refine_denoise`.** 0.6 to 0.8 for corrections (see above).
 - **Changing taste.** There is no way to steer a running session in a new direction. If your taste changes, start a new session (new `session` name).
 
@@ -175,8 +182,8 @@ Each session lives in `<storage_dir>/<session>/` (default `<ComfyUI user>/learn_
 ```
 lora/<lora_name>_0001.safetensors   rolling LoRA snapshots (standard ComfyUI LoRA keys)
 state.pt                            optimizer state, version counters, reference cache, KTO reference point
-samples/<id>.pt                     rated samples: latent, conditioning, mask, label
-index.json                          per-sample metadata (label, trained flag, margin) and the feedback version
+samples/<id>.pt                     rated samples: latent (+ shrunk latent), conditioning, mask, label
+index.json                          per-sample metadata (label, trained flag, draw count, margin) and the feedback version
 feedback.jsonl                      append-only event log (rotated to feedback.1.jsonl after 5 MB)
 ```
 

@@ -62,11 +62,22 @@ class LearnFromUse:
                 "enabled": ("BOOLEAN", {"default": True, "tooltip": "Off: model passes through, no LoRA, no training."}),
                 "strength": ("FLOAT", {"default": 1.0, "min": -10.0, "max": 10.0, "step": 0.05,
                                        "tooltip": "LoRA strength at generation time (0 = off)."}),
-                "train_steps": ("INT", {"default": 4, "min": 1, "max": 500,
-                                        "tooltip": "Optimizer steps run before generation when new feedback exists."}),
-                "learning_rate": ("FLOAT", {"default": 1e-4, "min": 1e-7, "max": 1e-2, "step": 1e-6}),
-                "rank": ("INT", {"default": 8, "min": 1, "max": 128, "tooltip": "Only used when the session is first created."}),
-                "loss_mode": (["kto", "sft"], {"default": "kto", "tooltip": "kto: likes + dislikes. sft: likes only."}),
+                "train_steps": ("INT", {"default": 10, "min": 1, "max": 500,
+                                        "tooltip": "Optimizer steps run before generation when new feedback exists. "
+                                                   "Each sample is trained only up to a fixed amount in total (a "
+                                                   "correction pair about 10 steps, a like about 25), after that it "
+                                                   "is kept on record only - the LoRA stops changing by itself."}),
+                "learning_rate": ("FLOAT", {"default": 3e-4, "min": 1e-7, "max": 1e-2, "step": 1e-6}),
+                "rank": ("INT", {"default": 16, "min": 1, "max": 128, "tooltip": "Only used when the session is first created."}),
+                "loss_mode": (["sft", "kto"], {"default": "sft",
+                                               "tooltip": "sft (recommended): learns from correction pairs (the "
+                                                          "corrected image only) and likes. Paint a mask over the "
+                                                          "part you liked - a like without a mask also copies "
+                                                          "unrelated details. There is no Dislike button: in tests a "
+                                                          "dislike alone barely changed anything, because it does not "
+                                                          "say what to draw instead - make a correction pair instead. "
+                                                          "kto (experimental): trains pairs as Diffusion-DPO (winner "
+                                                          "vs. loser) and dislikes from older sessions."}),
                 "beta": ("FLOAT", {"default": 5.0, "min": 0.1, "max": 500.0, "step": 0.1,
                                    "tooltip": "KTO/DPO beta. r = beta * log(e_ref / e_lora), where e is the relative error "
                                               "(scale-independent). Units differ from the definition before "
@@ -127,8 +138,8 @@ class LearnFromUse:
     CATEGORY = "learn_from_use"
 
     @classmethod
-    def IS_CHANGED(cls, model=None, session="default", enabled=True, strength=1.0, train_steps=4,
-                   learning_rate=1e-4, rank=8, loss_mode="kto", beta=5.0, replay=4, storage_dir="",
+    def IS_CHANGED(cls, model=None, session="default", enabled=True, strength=1.0, train_steps=10,
+                   learning_rate=3e-4, rank=16, loss_mode="sft", beta=5.0, replay=4, storage_dir="",
                    force_train=False, anchor_weight=1.0, **kwargs):
         if force_train and enabled:
             return float("nan")   # NaN != NaN -> re-executes on every queue
@@ -147,6 +158,7 @@ class LearnFromUse:
         sess = S.get_session(session, storage_dir or "")
         sess.lora_prefix = S.sanitize_name(lora_name or S.DEFAULT_LORA_PREFIX)
         sess.keep_snapshots = max(0, int(keep_snapshots))
+        sess.train_resolution = int(train_resolution or 0)
         if not enabled:
             return (gen, {"session": sess.name, "lora_version": sess.lora_version}, trainer.build_base_model(gen))
 
@@ -177,7 +189,10 @@ class LearnFromUseFeedback:
                 "positive": ("CONDITIONING",),
                 # D4 inpaint correction: used when the panel's "Inpaint correction" button runs only this node
                 "model": ("MODEL", {"tooltip": "For inpaint correction: the model output of the Learn From Use node (the same model that feeds the KSampler)."}),
-                "vae": ("VAE", {"tooltip": "For inpaint correction: the VAE used for decoding."}),
+                "vae": ("VAE", {"tooltip": "The VAE used for decoding. Needed for inpaint correction, and recommended "
+                                           "always: each image is then shrunk to the training resolution and "
+                                           "encoded again, which keeps the training target sharp (without it the "
+                                           "latent is averaged down, which blurs it)."}),
                 "clip": ("CLIP", {"tooltip": "For the correction prompt: needed when you type a correction prompt "
                                              "in the panel (connect the CLIP loader used for your prompts). Not "
                                              "needed if you leave the prompt empty, since the original prompt is "
@@ -255,6 +270,7 @@ class LearnFromUseFeedback:
             ui_images.append({"filename": fname, "subfolder": subfolder, "type": "temp"})
 
             sid = S.Session.new_sample_id()
+            small, small_res = _small_latent(vae, images[i:i + 1], samples_t[i:i + 1], sess.train_resolution)
             pending.append(S.PendingSample(
                 sample_id=sid,
                 latent=samples_t[i:i + 1].detach().to("cpu").clone(),
@@ -264,6 +280,8 @@ class LearnFromUseFeedback:
                 image_hw=(int(arr.shape[0]), int(arr.shape[1])),
                 created=time.time(),
                 image_path=os.path.join(full_folder, fname),
+                latent_small=small,
+                small_res=small_res,
             ))
             ui_samples.append({"sample_id": sid, "session": sess.name})
 
@@ -311,8 +329,10 @@ class LearnFromUseFeedback:
         image_path = os.path.join(full_folder, fname)
         Image.fromarray(arr).save(image_path, compress_level=1)
 
+        small, small_res = _small_latent(vae, images[:1], new_latent, sess.train_resolution)
         cid = sess.add_refine_candidate(sample_id, new_latent, mask.to("cpu"), cond, seed, image_path,
-                                        src["lora_version"], latent_lose=latent.detach().to("cpu").clone())
+                                        src["lora_version"], latent_lose=latent.detach().to("cpu").clone(),
+                                        latent_small=small, small_res=small_res)
         origin = origin or _msg("origin_manual")[1]
         with_prompt = bool(text and clip is not None)
         settings = (f"{sampler_name} / {scheduler} / {int(steps)} steps / denoise {float(denoise):g} "
@@ -327,6 +347,74 @@ class LearnFromUseFeedback:
                                        "settings_i18n": {"sampler": sampler_name, "scheduler": scheduler,
                                                          "steps": int(steps), "denoise": float(denoise),
                                                          "origin": origin, "with_prompt": with_prompt}}]}}
+
+
+class LearnFromUseUpgradeSamples:
+    """One-off maintenance: give samples stored by older versions (or without a VAE) a sharp shrunk latent."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "session": ("STRING", {"default": "default", "tooltip": "Session whose samples are converted."}),
+                "vae": ("VAE", {"tooltip": "The VAE the samples were generated with."}),
+                "train_resolution": ("INT", {"default": 512, "min": 64, "max": 2048, "step": 64,
+                                             "tooltip": "Same value as train_resolution of the Learn From Use node."}),
+            },
+            "optional": {
+                "storage_dir": ("STRING", {"default": "", "tooltip": "Same as on the Learn From Use node (empty = "
+                                                                       "default folder)."}),
+            },
+        }
+
+    RETURN_TYPES = ()
+    FUNCTION = "upgrade"
+    OUTPUT_NODE = True
+    CATEGORY = "learn_from_use"
+    DESCRIPTION = ("Run once on a session made before samples were shrunk with the VAE: every stored sample (and both "
+                   "halves of each correction pair) is decoded, shrunk to train_resolution as an image and encoded "
+                   "again. Without this, such samples are shrunk as latents, which blurs the training target. "
+                   "Samples that already have it are skipped. Do not train in the same queue.")
+
+    def upgrade(self, session, vae, train_resolution, storage_dir=""):
+        sess = S.get_session(session, storage_dir or "")
+        res = int(train_resolution)
+        done = skipped = failed = 0
+        folder = sess.samples_dir
+        names = sorted(f for f in os.listdir(folder) if f.endswith(".pt")) if os.path.isdir(folder) else []
+        for fn in names:
+            path = os.path.join(folder, fn)
+            with sess.lock:
+                it = torch.load(path, map_location="cpu", weights_only=False)
+                if it.get("latent_small") is not None and int(it.get("small_res", 0)) == res:
+                    skipped += 1
+                    continue
+                new = {}
+                for key, small_key in (("latent", "latent_small"), ("latent_lose", "latent_lose_small")):
+                    lat = it.get(key)
+                    if lat is None:
+                        continue
+                    img = vae.decode(lat.to(torch.float32))
+                    if img.ndim == 5:   # [B,T,H,W,C] (video VAE) -> [B*T,H,W,C]
+                        img = img.reshape(-1, *img.shape[-3:])
+                    new[small_key], _ = _small_latent(vae, img[:1], lat, res)
+                    if new[small_key] is None:
+                        new = None
+                        break
+                if not new:
+                    failed += 1
+                    continue
+                it.update(new)
+                it["small_res"] = res
+                tmp = path + ".tmp"
+                torch.save(it, tmp)
+                os.replace(tmp, path)
+                done += 1
+        text = f"{sess.name}: {done} samples converted, {skipped} already done, {failed} not converted"
+        if failed:
+            text += " (already at or below train_resolution, or see the log)"
+        logging.info("[LFU] upgrade samples - %s", text)
+        return {"ui": {"text": [text]}}
 
 
 def _is_link(v):
@@ -396,6 +484,36 @@ def _trace_sampler_settings(prompt, node_id, max_nodes=40, start=None):
     return {}, _msg("origin_no_sampler")[1]
 
 
+def _small_latent(vae, image, latent, train_resolution):
+    """Training target at train_resolution: the decoded IMAGE [1,H,W,C] shrunk and VAE-encoded again (averaging the
+    latent instead blurs it). -> (latent [1, ...] CPU, train_resolution), or (None, 0) when not needed/possible."""
+    if vae is None or not train_resolution:
+        return None, 0
+    import comfy.utils
+    try:
+        h, w = latent.shape[-2:]
+        ratio = image.shape[1] / h
+        hw = trainer.small_latent_hw(h, w, int(train_resolution), ratio)
+        if hw is None:
+            return None, 0
+        px = image[..., :3].movedim(-1, 1)
+        px = comfy.utils.common_upscale(px, int(round(hw[1] * ratio)), int(round(hw[0] * ratio)), "area",
+                                        "disabled").movedim(1, -1)
+        out = vae.encode(px).detach().to("cpu")
+        if out.ndim == latent.ndim - 1:      # video-style latent [B,C,T,H,W] stored, image VAE gave [B,C,H,W]
+            out = out.unsqueeze(2)
+        elif out.ndim == latent.ndim + 1 and out.shape[2] == 1:
+            out = out.squeeze(2)
+        if tuple(out.shape[:-2]) != tuple(latent.shape[:-2]) or tuple(out.shape[-2:]) != tuple(hw):
+            logging.warning("[LFU] shrunk latent has shape %s (expected %s + %s) - using the averaged fallback",
+                            tuple(out.shape), tuple(latent.shape[:-2]), hw)
+            return None, 0
+        return out.to(latent.dtype), int(train_resolution)
+    except Exception:
+        logging.exception("[LFU] could not shrink the sample with the VAE - using the averaged fallback")
+        return None, 0
+
+
 def _grow_mask(mask, grow):
     """float [H,W] (or [1,H,W]) pixel mask -> binarized (>0.5) and dilated by `grow` pixels, float [H,W]."""
     m = (mask.float() > 0.5).float()
@@ -409,8 +527,10 @@ def _grow_mask(mask, grow):
 NODE_CLASS_MAPPINGS = {
     "LearnFromUse": LearnFromUse,
     "LearnFromUseFeedback": LearnFromUseFeedback,
+    "LearnFromUseUpgradeSamples": LearnFromUseUpgradeSamples,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "LearnFromUse": "Learn From Use",
     "LearnFromUseFeedback": "Learn From Use (Feedback)",
+    "LearnFromUseUpgradeSamples": "Learn From Use (Upgrade Samples)",
 }

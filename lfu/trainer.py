@@ -6,10 +6,12 @@ Key rules:
   * adapters/optimizer live in the Session and persist across queue executions
 """
 
+import json
 import logging
 import math
 import os
 import random
+import re
 import time
 
 import torch
@@ -33,6 +35,50 @@ from comfy_extras.nodes_train import (
 from . import session as S
 
 LORA_DTYPE = torch.bfloat16
+
+# Experiment switches, read from <session dir>/experiment.json (absent = these defaults, the settings chosen by
+# the 2026-12 experiments). Not a node input on purpose: they exist to compare variants one difference at a time.
+EXPERIMENT_DEFAULTS = {
+    "fp32": True,              # keep LoRA weights + optimizer state in fp32 (bf16 rounds small updates away)
+    "standard_init": True,     # down random / up zero, instead of ComfyUI's up random / down zero
+    "layer_filter": r"blocks\.\d+\.(attn|mlp|ff)",   # regex on the module key; only matching modules get a LoRA
+    "sigma": "decay",          # "percent" = uniform over the model's schedule, "logit_normal" = sigmoid(N(0, 1)),
+                               # "uniform" = evenly over [sigma_min, sigma_max], "decay" = see _decay_weight
+    "decay_start": 0.5,        # "decay": generation progress (0 = pure noise, 1 = finished) where training fades out
+    "decay_end": 0.85,         # ... and where it has reached zero: beyond it only texture is left to learn
+    "high_noise_weight": 0.5,  # ... and how often the very noisiest level is drawn, relative to the middle
+    "sigma_min": 0.0,          # never train below this noise level: low noise teaches texture, high noise shape/colour
+    "sigma_max": 1.0,          # "uniform" only: upper end of the range
+    "loss_space": "velocity",  # sft only: "x0" or "velocity" (= x0 error / sigma^2)
+    "use_mask": True,          # False: loss over the whole image, masks ignored
+    "diff_mask": 1.0,          # pairs: weight the mask by (|winner - loser| / its 95th percentile) ^ this (0 = off)
+    "batch_size": 2,           # 0 = automatic
+    "new_per_run": 0,          # take only the oldest N new items per run (0 = all): feedback arriving one by one;
+                               # only forced runs train then, so that test renders in between do not
+}
+
+
+# switches of earlier experiments, removed 2026-12-15 (pair push-away terms, stop ratio, probes, gradient balance,
+# last-block / area rules, sft anchor, unmasked loss): older experiment.json files may still name them
+REMOVED_EXPERIMENT_KEYS = {"last_block_sigma", "grad_balance", "area_shift", "unmasked_weight", "unmasked_prob",
+                           "mask_norm", "sft_anchor", "sft_anchor_relative", "pair_loss", "pair_weight", "win_weight",
+                           "pair_margin", "probe", "stop_ratio", "progress", "pair_sigma_floor"}
+
+
+def load_experiment(session):
+    cfg = dict(EXPERIMENT_DEFAULTS)
+    path = os.path.join(session.dir, "experiment.json")
+    if os.path.isfile(path):
+        with open(path, "r", encoding="utf-8") as f:
+            user = json.load(f)
+        old = set(user) & REMOVED_EXPERIMENT_KEYS
+        if old:
+            logging.warning("[LFU] experiment.json: ignoring removed keys %s", sorted(old))
+        unknown = set(user) - set(cfg) - REMOVED_EXPERIMENT_KEYS
+        if unknown:
+            raise ValueError(f"[LFU] unknown keys in experiment.json: {sorted(unknown)}")
+        cfg.update({k: v for k, v in user.items() if k in cfg})
+    return cfg
 
 
 # ----------------------------------------------------------------------------
@@ -105,6 +151,9 @@ class _LFUBypassHook(BypassForwardHook):
             dtype = getattr(getattr(self.module, "weight", None), "dtype", None)
             if dtype not in (torch.float32, torch.float16, torch.bfloat16):
                 dtype = None
+            p = next((q for q in self.adapter.parameters() if q.ndim > 0), None)
+            if p is not None and p.dtype == torch.float32:
+                dtype = None             # fp32 experiment: never round the training weights down
             self._move_adapter_weights_to_device(comfy.model_management.get_torch_device(), dtype)
             self.handle = self.module.register_forward_hook(self._lora_hook, with_kwargs=True)
         if not getattr(self.module, "_lfu_forced", False):
@@ -132,6 +181,9 @@ class _LFUBypassHook(BypassForwardHook):
         if not self.active:
             return None
         x = args[0] if args else next(iter(kwargs.values()))
+        w = self.adapter.lora_down.weight if hasattr(self.adapter, "lora_down") else None
+        if w is not None and w.dtype == torch.float32 and x.dtype != torch.float32:
+            return self.adapter.g(out + self.adapter.h(x.float(), out).to(out.dtype))
         return self.adapter.g(out + self.adapter.h(x, out))
 
 
@@ -193,6 +245,8 @@ def ensure_adapters(session, model_patcher, rank):
     """Create (or restore from the last snapshot) the session's LoRA adapters once."""
     if session.adapters is not None:
         return
+    exp = load_experiment(session)
+    lora_dtype = torch.float32 if exp["fp32"] else LORA_DTYPE
     with torch.inference_mode(False), torch.enable_grad():
         # `_setup_lora_adapters_bypass` also registers BiasDiff *weight wrappers* on the patcher it is
         # given. Give it a throwaway clone (weight_wrapper_patches is copied on clone,
@@ -208,9 +262,19 @@ def ensure_adapters(session, model_patcher, rank):
         for k in [k for k in existing if k.endswith(".alpha")]:
             existing.setdefault(k[: -len(".alpha")] + ".weight.alpha", existing[k])
         n_existing = sum(1 for k in existing if k.endswith(".lora_up.weight"))
-        lora_sd, _all, manager = _setup_lora_adapters_bypass(scratch, existing, "LoRA", LORA_DTYPE, int(rank))
+        lora_sd, _all, manager = _setup_lora_adapters_bypass(scratch, existing, "LoRA", lora_dtype, int(rank))
         del scratch, _all, lora_sd
         adapters = {k: manager.adapters[k][0] for k in sorted(manager.adapters)}
+        if exp["layer_filter"]:
+            # Excluded modules keep their (zero-effect) hook and are only frozen: a module without the hook runs
+            # on weights that generation left as inference tensors, which autograd refuses to save.
+            session.frozen_adapters = {k for k in adapters if not re.search(exp["layer_filter"], k)}
+            logging.info("[LFU] layer_filter trains %d of %d adapters",
+                         len(adapters) - len(session.frozen_adapters), len(adapters))
+        if exp["standard_init"] and not n_existing:
+            for ad in adapters.values():
+                torch.nn.init.kaiming_uniform_(ad.lora_down.weight, a=5 ** 0.5)
+                torch.nn.init.zeros_(ad.lora_up.weight)
         params = {}
         for mkey, ad in adapters.items():
             for pname, p in ad.named_parameters():
@@ -317,12 +381,14 @@ class LFUTrainSampler(TrainSampler):
 
     def __init__(self, *, session, mode, beta, labels, masks, ids, must_idx, ref_cache, profile=False,
                  kinds=None, lose_latents=None, w_like=1.0, w_dislike=1.0, anchor_weight=1.0,
-                 start_params=None, **kwargs):
+                 start_params=None, exp=None, **kwargs):
         super().__init__(None, **kwargs)
         # kinds: per dataset index "like" / "dislike" / "pair"; lose_latents: dataset index -> loser latent
         # (already through process_latent_in, same shape as the winner) for "pair" items.
         self.kinds = kinds if kinds is not None else ["like" if l > 0 else "dislike" for l in labels]
         self.lose_latents = lose_latents or {}
+        self.exp = exp or dict(EXPERIMENT_DEFAULTS)
+        self.draw_log = []        # (sample id, sigma) of every draw, for the experiment log
         self.profile = profile    # profile the 3rd step with torch.profiler (benchmark runs only)
         self.profile_path = None
         self.session = session
@@ -372,7 +438,24 @@ class LFUTrainSampler(TrainSampler):
         if self.mode == "kto" and entries and random.random() < reuse_p:
             sigma, seed, e_ref = random.choice(entries)
             return float(sigma), int(seed), float(e_ref)
-        sigma = float(model_wrap.inner_model.model_sampling.percent_to_sigma(torch.rand((1,)).item()))
+        lo = min(max(float(self.exp["sigma_min"]), 1e-3), 0.95)
+        while True:
+            if self.exp["sigma"] == "logit_normal":
+                sigma = min(1.0 / (1.0 + math.exp(-random.gauss(0.0, 1.0))), 1.0)
+            elif self.exp["sigma"] == "uniform":
+                sigma = random.uniform(lo, float(self.exp["sigma_max"]))
+            elif self.exp["sigma"] == "decay":
+                sigma = random.uniform(1e-3, 1.0)
+                start, end, high = (float(self.exp[k]) for k in ("decay_start", "decay_end", "high_noise_weight"))
+                if random.random() > _decay_weight(1.0 - sigma, start, end, high):
+                    continue
+            else:
+                sigma = float(model_wrap.inner_model.model_sampling.percent_to_sigma(torch.rand((1,)).item()))
+            if sigma >= lo or self.exp["sigma_min"] <= 0:
+                break
+        if self.exp["sigma"] == "logit_normal":
+            sigma = max(sigma, 1e-3)
+        self.draw_log.append((self.ids[idx], sigma))
         return sigma, random.getrandbits(31), None
 
     def _anchor_on(self, idx):
@@ -494,6 +577,11 @@ class LFUTrainSampler(TrainSampler):
             else:
                 out.append((mm * e).sum() / denom)
         return torch.stack(out)
+
+    def _sft_loss(self, err, sigmas, indicies):
+        """Per-sample sft loss [B] from the squared x0 error (mask-weighted mean; "velocity" = / sigma^2)."""
+        e = self._reduce(err, indicies)
+        return e / sigmas.detach().float().reshape(-1) ** 2 if self.exp["loss_space"] == "velocity" else e
 
     def _outside_mask(self, e, idx):
         """1 - mask at latent resolution, broadcast to e ([C,(T,),H,W]); None if (almost) nothing is outside."""
@@ -662,7 +750,7 @@ class LFUTrainSampler(TrainSampler):
                                  s_idx, extra_args, dataset_size)
             e_theta = self._reduce((pred - x0) ** 2, s_idx)
             if not kto:
-                parts.append(e_theta)
+                parts.append(self._sft_loss((pred - x0) ** 2, s_sig, s_idx))
             else:
                 r = self.beta * (torch.log(e_ref.clamp_min(1e-8)) - torch.log(e_theta.clamp_min(1e-8)))
                 with torch.no_grad():
@@ -699,7 +787,8 @@ class LFUTrainSampler(TrainSampler):
             pw = self._predict(model_wrap, p["xt_w"].requires_grad_(True), sig, cond, [idx], extra_args, dataset_size)
             ew = self._reduce((pw - p["x0_w"]) ** 2, [idx])
             if not kto:
-                parts.append(ew)
+                # sft: the corrected image only (the loser is used only by diff_mask, to weight the mask)
+                parts.append(self._sft_loss((pw - p["x0_w"]) ** 2, p["sig"], [idx]))
                 self.stats.setdefault(self.ids[idx], []).append((ew.item(), None))
                 continue
             pl = self._predict(model_wrap, p["xt_l"].requires_grad_(True), sig, cond, [idx], extra_args, dataset_size)
@@ -723,7 +812,7 @@ class LFUTrainSampler(TrainSampler):
         self.timing["fwd"] += t2 - t1
 
         if bwd:
-            (loss / self.grad_acc).backward()
+            (torch.cat(parts).sum() / (sum(q.numel() for q in parts) * self.grad_acc)).backward()
             self.timing["bwd"] += self._now() - t2
         return loss
 
@@ -805,22 +894,29 @@ def _align_optimizer_state(optimizer):
                 st[k] = v.to(device=p.device, dtype=p.dtype if v.is_floating_point() else v.dtype)
 
 
-def _resize_latent(lat, target_px, ratio, multiple=2):
-    """Downscale a latent [..., H, W] so its pixel area is about target_px^2 (aspect kept, never upscales).
-    multiple: latent side multiple (Krea2 patch size 2). Area averaging in latent space is an approximation
-    of re-encoding a resized image (no VAE available here) - accepted trade-off for speed."""
+def small_latent_hw(h, w, target_px, ratio, multiple=2):
+    """Latent (h, w) whose pixel area is about target_px^2 (aspect kept, never upscales), or None = keep as is."""
     if not target_px or target_px <= 0:
-        return lat
-    h, w = lat.shape[-2:]
+        return None
     cur = float(h * w) * ratio * ratio
     tgt = float(target_px) ** 2
     if cur <= tgt:
-        return lat
+        return None
     s = (tgt / cur) ** 0.5
     nh = max(multiple, int(round(h * s / multiple)) * multiple)
     nw = max(multiple, int(round(w * s / multiple)) * multiple)
-    if (nh, nw) == (h, w):
+    return None if (nh, nw) == (h, w) else (nh, nw)
+
+
+def _resize_latent(lat, target_px, ratio, multiple=2):
+    """Downscale a latent [..., H, W] so its pixel area is about target_px^2 (aspect kept, never upscales).
+    multiple: latent side multiple (Krea2 patch size 2). Area averaging in latent space blurs the training target
+    (measured 2026-12): only the fallback for samples stored without a VAE-encoded small latent (see _small)."""
+    hw = small_latent_hw(*lat.shape[-2:], target_px, ratio, multiple)
+    if hw is None:
         return lat
+    h, w = lat.shape[-2:]
+    nh, nw = hw
     shp = lat.shape
     out = torch.nn.functional.interpolate(lat.reshape(-1, 1, h, w), size=(nh, nw), mode="area")
     return out.reshape(*shp[:-2], nh, nw)
@@ -832,6 +928,10 @@ REPLAY_FRESH_BOOST = 9.0    # extra replay weight of a never-trained sample, on 
 REPLAY_FRESH_HALF = 2.0     # that extra weight halves every this many runs that trained the sample
 MARGIN_TAIL = 3              # a run's margin = mean of its last N rewards (one reward = one random sigma -> noisy)
 MARGIN_EMA = 0.5             # stored margin = this * previous + (1 - this) * the run's margin, starting from 0
+# A sample is drawn into training batches at most this often over all runs, then only kept on record: the node
+# stops by itself, and one sample cannot pull the LoRA too far (2026-12 tests at batch 2: a pair is learned after
+# about 10 steps = 20 draws; a masked like needs about 25 steps = 50 draws, more of them left speckles).
+DRAW_CAP = {"pair": 20, "like": 50, "dislike": 50}
 
 
 def _lora_stats(session, backup):
@@ -871,6 +971,29 @@ def _lora_stats(session, backup):
             "param_norm": math.sqrt(raw2), "param_step": math.sqrt(rawstep2)}
 
 
+def _decay_weight(t, start, end, high):
+    """How often a noise level is trained, 0..1, by generation progress t = 1 - sigma: rises gently from `high` at
+    pure noise to 1 at t = 0.2, stays flat until `start`, then falls along a half cosine to 0 at `end`."""
+    if t >= end:
+        return 0.0
+    w = 1.0 if t >= 0.2 else high + (1.0 - high) * (0.5 - 0.5 * math.cos(math.pi * t / 0.2))
+    if t > start:
+        w *= 0.5 + 0.5 * math.cos(math.pi * (t - start) / (end - start))
+    return w
+
+
+def _diff_mask(mask, win, lose, power):
+    """`mask` [H,W] weighted by how much the winner differs from the loser there, so that an inpainted region
+    trains mostly where the correction really changed something. Latents are [1, ..., h, w]."""
+    d = (win - lose).abs()
+    d = d.mean(dim=tuple(range(d.ndim - 2)))
+    inside = F.interpolate(mask[None, None], size=d.shape, mode="area")[0, 0] > 0.5
+    if not bool(inside.any()):
+        return mask
+    d = (d / torch.quantile(d[inside], 0.95).clamp_min(1e-6)).clamp(0.0, 1.0) ** power
+    return mask * F.interpolate(d[None, None], size=mask.shape, mode="bilinear", align_corners=False)[0, 0]
+
+
 def _is_solved(margin):
     return margin is not None and margin > REPLAY_SOLVED_MARGIN
 
@@ -906,6 +1029,11 @@ def train(model, session, *, train_steps, learning_rate, rank, loss_mode, beta, 
     force=True: train even without new feedback, on already-trained feedback only (benchmark / extra pass).
     Returns a stats dict, or None if there was nothing to train."""
     new_ids = session.untrained_ids()
+    new_per_run = int(load_experiment(session)["new_per_run"])
+    if new_per_run > 0:
+        if not force:
+            return None
+        new_ids = new_ids[:new_per_run]
     if not new_ids and not force:
         return None
     if loss_mode == "kto" and beta > 300:
@@ -922,6 +1050,8 @@ def train(model, session, *, train_steps, learning_rate, rank, loss_mode, beta, 
         return {"steps": 0, "skipped": True}
 
     old = session.trained_ids(labels=labels_ok)
+    draws = session.get_draws(old)
+    old = [i for i in old if draws[i] < DRAW_CAP.get(session.label_of(i), DRAW_CAP["like"])]
     n_replay = max(0, int(replay))
     if not train_new:
         n_replay = max(n_replay, 1)   # forced run without new feedback: at least one old sample
@@ -946,6 +1076,7 @@ def train(model, session, *, train_steps, learning_rate, rank, loss_mode, beta, 
     w_dislike = max(0.2, min(1.0, n_like / n_dislike)) if n_dislike else 1.0
 
     t0 = time.time()
+    exp = load_experiment(session)
     with torch.inference_mode(False), torch.enable_grad():
         ensure_adapters(session, model, rank)
         if not session.adapters:
@@ -963,8 +1094,16 @@ def train(model, session, *, train_steps, learning_rate, rank, loss_mode, beta, 
         if res_key > 0:
             ratio = getattr(getattr(model.model, "latent_format", None), "spacial_downscale_ratio", 8)
             orig_shapes = [tuple(l.shape) for l in lat_list]
-            lat_list = [_resize_latent(l, res_key, ratio) for l in lat_list]
-            lose_raw = {k: _resize_latent(l, res_key, ratio) for k, l in lose_raw.items()}
+
+            def _small(k, key, lat):
+                """The VAE-encoded small latent stored at registration, else the averaged fallback."""
+                small = items[k].get(key)
+                if small is not None and int(items[k].get("small_res", 0)) == res_key and \
+                        tuple(small.shape[:-2]) == tuple(lat.shape[:-2]):
+                    return small.detach().clone().float()
+                return _resize_latent(lat, res_key, ratio)
+            lat_list = [_small(k, "latent_small", l) for k, l in enumerate(lat_list)]
+            lose_raw = {k: _small(k, "latent_lose_small", l) for k, l in lose_raw.items()}
             if any(tuple(l.shape) != s for l, s in zip(lat_list, orig_shapes)):
                 logging.info("[LFU] train_resolution %d: latent %s -> %s", res_key,
                              orig_shapes[0], tuple(lat_list[0].shape))
@@ -972,11 +1111,17 @@ def train(model, session, *, train_steps, learning_rate, rank, loss_mode, beta, 
         # conditioning entry of every sample is used (CLIPTextEncode-style single entry).
         labels = [1 if it["label"] == "like" else -1 for it in items]   # pairs: unused (kinds decides)
         masks = [None if it.get("mask") is None else it["mask"].float() for it in items]
+        if not exp["use_mask"]:
+            masks = [None] * len(masks)
+        if exp["diff_mask"] > 0:
+            for k, lose in lose_raw.items():
+                if masks[k] is not None:
+                    masks[k] = _diff_mask(masks[k], lat_list[k], lose, float(exp["diff_mask"]))
         must_idx = list(range(len(train_new)))
         shapes = {tuple(l.shape) for l in lat_list}
         multires = len(shapes) > 1
         num_images = len(lat_list)
-        batch_size = 1 if multires else min(num_images, MAX_BATCH_SIZE)
+        batch_size = 1 if multires else min(num_images, int(exp["batch_size"]) or MAX_BATCH_SIZE)
 
         mp = model.clone()
         # TODO(verify): TrainLoraNode also calls mp.set_model_compute_dtype(bf16) (manual_cast_dtype +
@@ -1003,7 +1148,9 @@ def train(model, session, *, train_steps, learning_rate, rank, loss_mode, beta, 
         # ---- optimizer (persistent) ----
         # same rule as the training loop below (alpha is a frozen 0-dim scalar) - not p.requires_grad, which
         # generation-time moves / revives can leave False on the LoRA weights
-        trainable = [p for p in session.params.values() if p.ndim > 0]
+        frozen = {f"{k}.{n}" for k in getattr(session, "frozen_adapters", ())
+                  for n, _ in session.adapters[k].named_parameters()}
+        trainable = [p for n, p in session.params.items() if p.ndim > 0 and n not in frozen]
         if session.optimizer is None:
             session.optimizer = _create_optimizer("AdamW", trainable, learning_rate)
             if session.opt_state is not None:
@@ -1025,7 +1172,7 @@ def train(model, session, *, train_steps, learning_rate, rank, loss_mode, beta, 
         sampler = LFUTrainSampler(
             session=session, mode=loss_mode, beta=beta, labels=labels, masks=masks, ids=ids,
             kinds=kinds, lose_latents=lose_latents,
-            w_like=w_like, w_dislike=w_dislike, anchor_weight=anchor_weight, start_params=backup,
+            w_like=w_like, w_dislike=w_dislike, anchor_weight=anchor_weight, start_params=backup, exp=exp,
             must_idx=must_idx, ref_cache=session.get_ref_cache(ids, f"v{REF_CACHE_FORMAT}:{res_key}"),
             profile=PROFILE_STEP and bool(force) and int(train_steps) >= 3,
             optimizer=optimizer, loss_callback=losses.append,
@@ -1046,8 +1193,8 @@ def train(model, session, *, train_steps, learning_rate, rank, loss_mode, beta, 
         injections = []
         try:
             mp.model.requires_grad_(False).train()
-            for p in session.params.values():
-                p.requires_grad_(p.ndim > 0)   # alpha is a frozen scalar inside LoraDiff
+            for n, p in session.params.items():
+                p.requires_grad_(p.ndim > 0 and n not in frozen)   # alpha is a frozen scalar inside LoraDiff
 
             # gradient checkpointing per block (see CHECKPOINT_DEPTH)
             # blocks only: find_modules_at_depth also returns top-level Linear layers (first, tproj.*) - no memory
@@ -1059,6 +1206,9 @@ def train(model, session, *, train_steps, learning_rate, rank, loss_mode, beta, 
             n_blocks = sum(1 for m in patched if type(m).__name__ == "SingleStreamBlock")
             logging.info("[LFU] gradient checkpointing: %d modules (%d SingleStreamBlock)", len(patched), n_blocks)
 
+            # A model left loaded by a generation on the same (raw) model holds weights created in inference mode;
+            # load_models_gpu would keep them and backward fails ("Inference tensors cannot be saved for backward").
+            comfy.model_management.unload_all_models()
             torch.cuda.empty_cache()
             comfy.model_management.load_models_gpu([mp], memory_required=1e20, force_full_load=True)
             torch.cuda.empty_cache()
@@ -1151,6 +1301,7 @@ def train(model, session, *, train_steps, learning_rate, rank, loss_mode, beta, 
         session.store_margins(new_margins)
     # samples picked but never reached by a step stay uncounted (a new one gets 0 = full replay boost)
     session.add_train_counts(train_new, sampler.stats)
+    session.add_draws({i: len(s) for i, s in sampler.stats.items()})
     # solved share of ALL trained samples of the session (a run's own samples would under-report it: replay
     # avoids solved ones); samples without a margin yet count as not solved
     pool = list(dict.fromkeys(old + train_new))
@@ -1170,6 +1321,13 @@ def train(model, session, *, train_steps, learning_rate, rank, loss_mode, beta, 
          "w_like": w_like, "w_dislike": w_dislike, "n_like": n_like, "n_dislike": n_dislike,
          "anchor_weight": anchor_weight, "rank": int(rank), "train_resolution": res_key,
          "loss_first": losses[0], "loss_last": losses[-1], **lora_stats,
+         "experiment": exp,
+         "draws": [[i, round(sg, 4)] for i, sg in sampler.draw_log] if exp != EXPERIMENT_DEFAULTS else None,
+         "adapters": sorted({re.sub(r"\.\d+\.", ".N.", k) for k in session.adapters
+                              if k not in getattr(session, "frozen_adapters", ())}) if exp != EXPERIMENT_DEFAULTS
+         else None,
+         "n_adapters": len(session.adapters) - len(getattr(session, "frozen_adapters", ())),
+         "losses": [round(x, 6) for x in losses] if exp != EXPERIMENT_DEFAULTS else None,
          "anchor_mean": sum(sampler.anchor_vals) / len(sampler.anchor_vals) if sampler.anchor_vals else None},
     )
     session.save_snapshot(optimizer)

@@ -56,7 +56,7 @@ const I18N = {
         rate_tip_new: "Submits immediately. The mask can still be edited after submitting (until it is trained)",
         rate_tip_cancel: "Press again to cancel the submission (only until it is learned on the next generation)",
         rate_tip_none: "Cannot be cancelled",
-        status_line: "LoRA v{v} · {untrained} untrained · 👍{likes} 👎{dislikes}",
+        status_line: "LoRA v{v} · {untrained} untrained · 👍{likes} · pairs {pairs}",
         status_title: "Session {session}\nStorage: {dir}\nTotal feedback: {total}",
         status_fail: "Status check failed: {err}",
         mask_saving: "Saving mask…",
@@ -131,7 +131,7 @@ const I18N = {
         rate_tip_new: "누르면 바로 제출됩니다. 마스크는 제출 뒤에도 (학습 전까지) 고칠 수 있습니다",
         rate_tip_cancel: "다시 누르면 제출 취소 (다음 생성에서 학습되기 전까지만)",
         rate_tip_none: "취소할 수 없습니다",
-        status_line: "LoRA v{v} · 미학습 {untrained} · 👍{likes} 👎{dislikes}",
+        status_line: "LoRA v{v} · 미학습 {untrained} · 👍{likes} · 교정 페어 {pairs}",
         status_title: "세션 {session}\n저장 위치: {dir}\n피드백 총 {total}개",
         status_fail: "상태 조회 실패: {err}",
         mask_saving: "마스크 저장 중…",
@@ -426,6 +426,12 @@ function ensurePanel(node) {
     return state;
 }
 
+// The Dislike button is hidden: in tests (2026-12) a dislike alone barely changed the LoRA, since it does not say
+// what to draw instead. The "worse" side lives on inside correction pairs (the original image). Old dislikes and the
+// kto loss mode keep working on the server.
+const SHOW_DISLIKE = false;
+const LIKE_RADIUS = SHOW_DISLIKE ? "6px 0 0 6px" : "6px";
+
 // Empty card shown before the first execution so the controls are discoverable.
 function renderPlaceholder(node, state, text) {
     state.samples = [];
@@ -436,8 +442,8 @@ function renderPlaceholder(node, state, text) {
         text: text || t("placeholder"),
         style: { flex: "1 1 0", minHeight: "40px", display: "flex", alignItems: "center", justifyContent: "center", border: "1px dashed rgba(160,160,160,0.5)", borderRadius: "4px", opacity: 0.7, lineHeight: "1.4", textAlign: "center", padding: "0 8px" },
     });
-    const likeBtn = btn(t("btn_like"), { borderRadius: "6px 0 0 6px", borderRight: "none" });
-    const dislikeBtn = btn(t("btn_dislike"), { borderRadius: "0 6px 6px 0" });
+    const likeBtn = btn(t("btn_like"), { borderRadius: LIKE_RADIUS, ...(SHOW_DISLIKE ? { borderRight: "none" } : {}) });
+    const dislikeBtn = btn(t("btn_dislike"), { borderRadius: "0 6px 6px 0", ...(SHOW_DISLIKE ? {} : { display: "none" }) });
     const maskBtn = btn(t("btn_mask"));
     const refineBtn = btn(t("btn_refine"));
     refineBtn.title = t("refine_tip_nomask");
@@ -475,8 +481,8 @@ function renderSamples(node, state) {
         stage.addEventListener("mouseleave", () => { hint.style.opacity = "0"; });
 
         // normal row: like / dislike toggle + mask + refine
-        const likeBtn = btn(t("btn_like"), { borderRadius: "6px 0 0 6px", borderRight: "none" });
-        const dislikeBtn = btn(t("btn_dislike"), { borderRadius: "0 6px 6px 0" });
+        const likeBtn = btn(t("btn_like"), { borderRadius: LIKE_RADIUS, ...(SHOW_DISLIKE ? { borderRight: "none" } : {}) });
+        const dislikeBtn = btn(t("btn_dislike"), { borderRadius: "0 6px 6px 0", ...(SHOW_DISLIKE ? {} : { display: "none" }) });
         const seg = el("div", { style: { display: "flex" } }, [likeBtn, dislikeBtn]);
         const maskBtn = btn(t("btn_mask"));
         const refineBtn = btn(t("btn_refine"));
@@ -605,7 +611,7 @@ async function refreshStatus(state, sessionName) {
         const j = await r.json();
         if (!r.ok) throw new Error(srvErr(j, r.status));
         state.statusLine.textContent =
-            t("status_line", { v: j.lora_version, untrained: j.feedback_untrained, likes: j.likes, dislikes: j.dislikes });
+            t("status_line", { v: j.lora_version, untrained: j.feedback_untrained, likes: j.likes, dislikes: j.dislikes, pairs: j.pairs ?? 0 });
         state.statusLine.title = t("status_title", { session: j.session, dir: j.dir, total: j.feedback_total });
     } catch (e) {
         state.statusLine.textContent = t("status_fail", { err: e });
