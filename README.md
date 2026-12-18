@@ -4,7 +4,7 @@ Rate images while you generate, and let a LoRA learn from that feedback inside y
 
 Add two nodes to a workflow. After each generation, paint a mask over a part you like and click **Like**, or paint over a flaw and let an inpaint fix it. The next time you press Queue, the main node trains the LoRA for a few optimizer steps on that feedback, attaches it to the model, and generates. A confirmed inpaint fix is stored as a correction pair (original = worse, fix = better), and the LoRA learns the fix in the masked region.
 
-The LoRA is meant to work together with your prompt: it makes the model fail less often at things the prompt already asks for. It is deliberately conservative. Each sample is trained only up to a fixed amount, so the LoRA stops changing by itself, and the overall colour or tone of the image is hardly touched (use the prompt for that).
+The LoRA is meant to work together with your prompt: it makes the model fail less often at things the prompt already asks for. It is deliberately conservative. In the default `sft` mode each sample is trained only up to a fixed amount, and the overall colour or tone of the image is hardly touched (use the prompt for that).
 
 It is not a training tool. It is a way to nudge a model toward your taste by using it.
 
@@ -18,10 +18,11 @@ It is not a training tool. It is a way to nudge a model toward your taste by usi
 - **Mask editing until trained.** You can change the mask of a submitted sample while it is still waiting to be trained. An empty mask means the whole image.
 - **Inpaint correction to correction pair.** Paint a mask, generate a corrected candidate, confirm it: the corrected image is learned in the masked region, most strongly where it really differs from the original.
 - **Dislike = record only.** In the default `sft` mode a dislike is stored with its mask but not trained: in tests, training on dislikes either damaged the image or got in the way of the likes, since a dislike does not say what to draw instead. To fix a flaw, make a correction pair.
-- **Self-limiting training.** Each sample is drawn into training only up to a fixed number of times over all runs (a correction pair about 10 steps, a like about 25), then kept on record only.
+- **Per-sample training limit (`sft`).** Each sample is drawn into training only up to a fixed number of times over all runs (a correction pair about 10 steps, a like about 25), then kept on record only. `kto` has no such limit; it replays samples it has already learned less often.
 - **Sharp training targets.** With a VAE connected to the feedback node, each image is shrunk to the training resolution and encoded again (shrinking the latent itself blurs the target and the LoRA learns the blur).
 - **Replay with priority.** Each run mixes in older samples; little-trained ones are picked more often.
-- **Two objectives.** `sft` (default) learns the liked or corrected image. `kto` (experimental) trains likes and dislikes with KTO and pairs as region Diffusion-DPO.
+- **Training objectives.** `sft` (default) learns the liked or corrected image. `kto` (experimental) trains likes and dislikes with KTO and pairs as region Diffusion-DPO. `sft+dislike` (experimental) is `sft` plus KTO's dislike term; set `beta` to about 50. In closed-loop tests (2026-12-18) neither experimental mode beat `sft`: `kto` either barely learned corrections (low learning rate) or broke the texture (3e-4), and `sft+dislike` damaged the texture and blocked corrections.
+- **Corrections drawn without the LoRA.** The feedback node switches the learned LoRA off while it inpaints a correction (`correct_with_lora`, off by default). A correction drawn with the LoRA becomes a training target that carries the LoRA's own look, and in closed-loop tests this fed back into wrinkled, embossed textures within 25-35 cycles; drawn without it the texture stayed close to the original while the corrections were still learned.
 - **Raw-model / turbo-model split.** Train against the raw model and generate on a speed-up (turbo) variant.
 - **A/B output.** A third output, `model_without_lora`, is the generation model with the learned LoRA switched off, for side-by-side comparison.
 - **Rolling LoRA snapshots** saved in the standard ComfyUI LoRA format, loadable with a normal LoRA loader.
@@ -68,7 +69,7 @@ Outputs: `model` (generation model + learned LoRA), `session` (handle for the fe
 | `train_steps` | 10 | Optimizer steps per run that has new feedback. |
 | `learning_rate` | 3e-4 | AdamW learning rate. |
 | `rank` | 16 | LoRA rank. Only used when the session is first created. |
-| `loss_mode` | `sft` | `sft` (likes and correction pairs) or `kto` (experimental, see above). |
+| `loss_mode` | `sft` | `sft` (likes and correction pairs), `kto` or `sft+dislike` (both experimental, see above). |
 | `beta` | 5.0 | `kto` only: scale of the KTO/DPO reward. See [tuning notes](#tuning-notes). |
 | `replay` | 4 | Older samples mixed into each run. |
 | `sampling_model` (optional) | | Generation model, e.g. raw model + turbo LoRA. If empty, the LoRA is attached to `model`. |
@@ -89,13 +90,14 @@ An output node. It shows the generated images, registers each one as a pending s
 | `images` | The decoded images (VAE Decode). |
 | `latent` | The KSampler output latent of the same batch. |
 | `positive` | The same positive CONDITIONING that goes into the KSampler. |
-| `model` (optional) | Needed for inpaint corrections: the `model` output of `Learn From Use`. |
+| `model` (optional) | Needed for inpaint corrections: the `model` output of `Learn From Use`. The learned LoRA is switched off for the correction unless `correct_with_lora` is on. |
 | `vae` (optional) | Needed for inpaint corrections, and recommended always: samples are then shrunk to `train_resolution` as images, which keeps the training target sharp. |
 | `clip` (optional) | Needed only if you type a separate correction prompt in the panel. |
 | `refine_settings` (optional) | `follow sampler`: use the steps, sampler and scheduler of the sampler that made the latent. `manual`: use the `refine_*` values below. |
 | `refine_steps`, `refine_sampler`, `refine_scheduler` (optional) | Inpaint settings used by `manual` (and as fallback when the sampler settings cannot be found). |
 | `refine_denoise` (optional) | Inpaint denoise, used in both modes (default 0.75). |
 | `grow_mask` (optional) | Pixels by which the mask is expanded before inpainting (default 16). |
+| `correct_with_lora` (optional) | Off (default, recommended): corrections are inpainted without the learned LoRA. On: with it (see Features). |
 
 The inputs are optional so that an unconnected feedback node does not break validation of the whole workflow; unconnected required inputs simply skip sample registration for that run.
 
@@ -136,7 +138,7 @@ Images you do not rate are not used for training. A correction pair teaches more
 ### Inpaint corrections
 
 1. Paint a mask over the flaw and press the refine button on the card. This runs only the feedback node (partial execution), so the upstream generation is not repeated.
-2. A candidate appears in the card: the masked area is resampled with the current model (the rest stays as in the original latent).
+2. A candidate appears in the card: the masked area is resampled with the generation model without the learned LoRA (the rest stays as in the original latent). Set `correct_with_lora` to draw it with the LoRA instead.
 3. Confirm the candidate to store a pair (corrected = preferred, original = rejected) and lock the card, or try another seed, or cancel. Pairs cannot be cancelled after confirming.
 
 Use `refine_denoise` of about 0.6 to 0.8 for corrections. With 1.0 the region is repainted from scratch, which often gives a different image rather than a fixed one and produces noisy pairs.

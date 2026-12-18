@@ -150,11 +150,21 @@ def to_cpu_tree(obj):
     return obj
 
 
+def _replace(src, dst):
+    """os.replace that waits out a short lock: on Windows a virus scanner or indexer may hold the target for a moment."""
+    for wait in (0.05, 0.1, 0.2, 0.5, 1.0, 2.0):
+        try:
+            return os.replace(src, dst)
+        except PermissionError:
+            time.sleep(wait)
+    os.replace(src, dst)
+
+
 def _atomic_write_text(path, text):
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(text)
-    os.replace(tmp, path)
+    _replace(tmp, path)
 
 
 @dataclass
@@ -304,7 +314,7 @@ class Session:
             path = self._sample_path(sample_id)
             tmp = path + ".tmp"
             torch.save(item, tmp)
-            os.replace(tmp, path)
+            _replace(tmp, path)
             image_file = None
             if p.image_path and os.path.isfile(p.image_path):
                 image_file = f"{sample_id}.png"
@@ -371,7 +381,7 @@ class Session:
             item["mask"] = None if mask is None else mask.to(torch.float16)
             tmp = path + ".tmp"
             torch.save(item, tmp)
-            os.replace(tmp, path)
+            _replace(tmp, path)
             meta["has_mask"] = mask is not None
             self._write_index()
             self.append_log({"event": "feedback_mask", "ts": time.time(), "sample_id": sample_id,
@@ -462,7 +472,7 @@ class Session:
             path = self._sample_path(pair_id)
             tmp = path + ".tmp"
             torch.save(item, tmp)
-            os.replace(tmp, path)
+            _replace(tmp, path)
             image_file = None
             if c["image_path"] and os.path.isfile(c["image_path"]):
                 image_file = f"{pair_id}.png"
@@ -638,7 +648,7 @@ class Session:
                 sd, tmp, metadata={"lfu_version": str(self.lora_version), "rank": str(self.rank),
                                    "lfu_format": "comfy_lora"}
             )
-            os.replace(tmp, path)
+            _replace(tmp, path)
             self.lora_sd = sd
 
             opt_sd = None
@@ -653,7 +663,7 @@ class Session:
             }
             tmp = os.path.join(self.dir, "state.pt.tmp")
             torch.save(state, tmp)
-            os.replace(tmp, os.path.join(self.dir, "state.pt"))
+            _replace(tmp, os.path.join(self.dir, "state.pt"))
 
             keep = int(self.keep_snapshots)
             snaps = snapshot_files(self.lora_dir)

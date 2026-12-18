@@ -20,7 +20,7 @@
         "tooltip": "Only used when the session is first created."
       },
       "loss_mode": {
-        "tooltip": "sft: likes and pairs are learned, dislikes are recorded only. kto: likes + dislikes with KTO, pairs with DPO."
+        "tooltip": "sft (recommended): likes and pairs are learned, dislikes are recorded only. kto (experimental): likes + dislikes with KTO, pairs with DPO - in closed-loop tests (2026-12-18) a low learning rate barely learned corrections and a high one broke the texture. sft+dislike (experimental): sft plus a gentle push away from dislikes (beta about 50) - damaged the texture and blocked corrections in the same tests."
       },
       "beta": {
         "tooltip": "KTO/DPO beta. r = beta * log(e_ref / e_lora), where e is the relative error (scale-independent). Units differ from the definition before 2026-12-10 (absolute error difference, 1000). The measured log ratio is about 0.005, so 5 is a weak signal - tune 50-100 while watching the report's saturated ratio (keep it below 30%)."
@@ -68,7 +68,7 @@
         "tooltip": "KSampler output latent of the same batch."
       },
       "model": {
-        "tooltip": "For inpaint correction: the model output of the Learn From Use node (the same model that feeds the KSampler)."
+        "tooltip": "For inpaint correction: the model output of the Learn From Use node (the same model that feeds the KSampler). The learned LoRA is switched off for the correction unless correct_with_lora is on."
       },
       "vae": {
         "tooltip": "For inpaint correction: the VAE used for decoding."
@@ -84,6 +84,9 @@
       },
       "refine_denoise": {
         "tooltip": "Denoise for inpaint corrections (used in both modes). About 0.6-0.8 keeps the original layout while still letting structure (e.g. fingers) be redrawn; 1.0 repaints the region from scratch."
+      },
+      "correct_with_lora": {
+        "tooltip": "Off (recommended): inpaint corrections are drawn without the learned LoRA. On: drawn with it. In closed-loop tests (2026-12-18) corrections drawn with the LoRA fed its own look back in and built up wrinkled, embossed textures within 25-35 cycles; drawn without it the texture stayed close to the original and the corrections were still learned."
       }
     }
   }

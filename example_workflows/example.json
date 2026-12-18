@@ -417,6 +417,7 @@
         "simple",
         0.6000000000000001,
         16,
+        false,
         ""
       ],
       "widgets_values_named": {

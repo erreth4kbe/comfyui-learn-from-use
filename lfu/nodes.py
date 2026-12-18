@@ -64,12 +64,13 @@ class LearnFromUse:
                                        "tooltip": "LoRA strength at generation time (0 = off)."}),
                 "train_steps": ("INT", {"default": 10, "min": 1, "max": 500,
                                         "tooltip": "Optimizer steps run before generation when new feedback exists. "
-                                                   "Each sample is trained only up to a fixed amount in total (a "
+                                                   "sft: each sample is trained only up to a fixed amount in total (a "
                                                    "correction pair about 10 steps, a like about 25), after that it "
-                                                   "is kept on record only - the LoRA stops changing by itself."}),
+                                                   "is kept on record only. kto: no such limit; samples already "
+                                                   "learned are replayed less often."}),
                 "learning_rate": ("FLOAT", {"default": 3e-4, "min": 1e-7, "max": 1e-2, "step": 1e-6}),
                 "rank": ("INT", {"default": 16, "min": 1, "max": 128, "tooltip": "Only used when the session is first created."}),
-                "loss_mode": (["sft", "kto"], {"default": "sft",
+                "loss_mode": (["sft", "kto", "sft+dislike"], {"default": "sft",
                                                "tooltip": "sft (recommended): learns from correction pairs (the "
                                                           "corrected image only) and likes. Paint a mask over the "
                                                           "part you liked - a like without a mask also copies "
@@ -79,7 +80,14 @@ class LearnFromUse:
                                                           "dislike does not say what to draw instead - make a "
                                                           "correction pair to fix a flaw. kto (experimental): trains "
                                                           "likes and dislikes with KTO and pairs as Diffusion-DPO "
-                                                          "(winner vs. loser)."}),
+                                                          "(winner vs. loser). sft+dislike (experimental): sft "
+                                                          "for likes and pairs, and dislikes gently push away "
+                                                          "from the disliked image (set beta to about 50). In "
+                                                          "closed-loop tests (2026-12-18) neither experimental "
+                                                          "mode beat sft: kto barely learned corrections at a low "
+                                                          "learning rate and broke the texture at 3e-4; "
+                                                          "sft+dislike damaged the texture and blocked "
+                                                          "corrections."}),
                 "beta": ("FLOAT", {"default": 5.0, "min": 0.1, "max": 500.0, "step": 0.1,
                                    "tooltip": "KTO/DPO beta. r = beta * log(e_ref / e_lora), where e is the relative error "
                                               "(scale-independent). Units differ from the definition before "
@@ -190,7 +198,7 @@ class LearnFromUseFeedback:
                 "latent": ("LATENT", {"tooltip": "KSampler output latent of the same batch."}),
                 "positive": ("CONDITIONING",),
                 # D4 inpaint correction: used when the panel's "Inpaint correction" button runs only this node
-                "model": ("MODEL", {"tooltip": "For inpaint correction: the model output of the Learn From Use node (the same model that feeds the KSampler)."}),
+                "model": ("MODEL", {"tooltip": "For inpaint correction: the model output of the Learn From Use node (the same model that feeds the KSampler). The learned LoRA is switched off for the correction unless correct_with_lora is on."}),
                 "vae": ("VAE", {"tooltip": "The VAE used for decoding. Needed for inpaint correction, and recommended "
                                            "always: each image is then shrunk to the training resolution and "
                                            "encoded again, which keeps the training target sharp (without it the "
@@ -211,6 +219,13 @@ class LearnFromUseFeedback:
                                              "tooltip": "Denoise for inpaint corrections (used in both modes). About 0.6-0.8 keeps the original layout while still letting structure (e.g. fingers) be redrawn; 1.0 repaints the region from scratch."}),
                 "grow_mask": ("INT", {"default": 16, "min": 0, "max": 256,
                                       "tooltip": "Pixels to expand the mask by before inpainting a correction."}),
+                "correct_with_lora": ("BOOLEAN", {"default": False,
+                                      "tooltip": "Off (recommended): inpaint corrections are drawn without the "
+                                                 "learned LoRA. On: drawn with it. In closed-loop tests "
+                                                 "(2026-12-18) corrections drawn with the LoRA fed its own look "
+                                                 "back in and built up wrinkled, embossed textures within 25-35 "
+                                                 "cycles; drawn without it the texture stayed close to the "
+                                                 "original and the corrections were still learned."}),
             },
             "hidden": {"prompt": "PROMPT", "unique_id": "UNIQUE_ID"},
         }
@@ -227,7 +242,8 @@ class LearnFromUseFeedback:
 
     def register(self, session=None, images=None, latent=None, positive=None, model=None, vae=None, clip=None,
                  refine_settings=REFINE_FOLLOW, refine_steps=8, refine_sampler="euler",
-                 refine_scheduler="simple", refine_denoise=0.75, grow_mask=16, prompt=None, unique_id=None):
+                 refine_scheduler="simple", refine_denoise=0.75, grow_mask=16, correct_with_lora=False,
+                 prompt=None, unique_id=None):
         # --- refine branch (D4): a pending request means this run was queued by the panel's inpaint correction button ---
         if session is not None:
             req = S.get_session(session["session"]).take_refine_request()
@@ -241,6 +257,8 @@ class LearnFromUseFeedback:
                 if refine_settings not in (REFINE_MANUAL, _LEGACY_REFINE_MANUAL):
                     found, origin = _trace_sampler_settings(prompt, unique_id, start=req.get("trace_from"))
                     cfg.update(found)
+                if not bool(correct_with_lora):   # old workflows may load "" into this slot
+                    model = trainer.strip_lfu_lora(model)
                 return self._refine(S.get_session(session["session"]), req, model, vae, cfg["steps"],
                                     cfg["sampler_name"], cfg["scheduler"], refine_denoise, grow_mask, origin,
                                     clip=clip)
