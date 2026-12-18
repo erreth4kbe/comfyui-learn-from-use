@@ -160,6 +160,10 @@ LFU uses its own torch forward hooks (one per module) instead of ComfyUI's forwa
 
 Switching the LoRA off for reference passes sets the adapter multiplier to 0 (the adapter's `h()` multiplies by it). It must be back to 1.0 before backward, because checkpointing recomputes the forward.
 
+### Export
+
+`POST /learn_from_use/export_lora` (`lfu/export.py`, `merge_loras`) merges the latest main and dislike snapshots into one standard LoRA file: for each module `up = cat([strength * s_a * up_a, -w * s_b * up_b], dim=1)`, `down = cat([down_a, down_b], dim=0)`, `alpha = rank` (`s = alpha / rank`). It is exact (rank = sum of the ranks, no SVD) and uses only on-disk snapshots. Files go to `<session>/export/`; the frontend button is added last on the main node with `serialize: false` so `widgets_values` is unchanged.
+
 ## 7. Why no deep copy
 
 ComfyUI's `TrainLoraNode` clones the model with `force_deepcopy=True`, copying all weights. That is acceptable for one-off training but not for training on every queue. Here, training uses `model.clone()` (shallow) plus hooks. The consequence is that anything touched on the shared model must be restored in `finally`: `requires_grad`, train mode, gradient-checkpointing patches, global flags. A past crash (NoneType errors and infinite recursion) came from gradient checkpointing patching top-level Linear layers, which saved and restored other nodes' bypass hooks; checkpointing now covers only non-leaf modules (depth 2 blocks), and the patch/unpatch helpers restore only if the wrapper is still ours.

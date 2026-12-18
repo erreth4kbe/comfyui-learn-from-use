@@ -81,6 +81,16 @@ Outputs: `model` (generation model + learned LoRA), `session` (handle for the fe
 | `anchor_weight` (optional) | 1.0 | `kto` only: keeps the area outside a mask close to the start of the run. 0 turns it off. |
 | `dislike_strength` (optional) | 1.0 | `sft` only: weight with which the dislike LoRA is subtracted at generation. 0 turns it off. |
 
+**Export LoRA.** The button at the bottom of the node (it is not saved in the workflow) writes ONE standard LoRA file from the latest snapshots on disk, using the node's current `strength`, `dislike_strength` and `loss_mode`:
+
+```
+exported = main LoRA * strength  -  dislike LoRA * dislike_strength
+```
+
+The merge is exact (the two LoRAs are concatenated, no SVD), so the file's rank is the sum of both ranks (e.g. 16 + 16 = 32). The ratio between the two parts is fixed at export; a loader's strength then scales both together. The file goes to `<session folder>/export/<lora_name>_<session>_m<main version>_d<dislike version>_s<strength>_w<dislike_strength>.safetensors` (an existing file with the same name is reused); move it into `models/loras` yourself to use it with a LoRA loader. In `kto` mode, or with `dislike_strength` 0, only the main LoRA is exported (scaled by `strength`).
+
+Load it with a normal LoRA loader such as `LoraLoaderModelOnly`; the order relative to other LoRA loaders does not matter. Checked 2026-12-18 (Krea2 int8 + Turbo): this gave nearly the same image as the node itself. Avoid `LoraLoaderBypassModelOnly` when another bypass loader is in the chain (e.g. a Turbo LoRA loaded in bypass mode): ComfyUI's bypass loaders do not stack, only the last one takes effect.
+
 ### Learn From Use (Feedback) (`LearnFromUseFeedback`)
 
 An output node. It shows the generated images, registers each one as a pending sample, and provides the feedback panel.
@@ -180,6 +190,8 @@ Each session lives in `<storage_dir>/<session>/` (default `<ComfyUI user>/learn_
 
 ```
 lora/<lora_name>_0001.safetensors   rolling LoRA snapshots (standard ComfyUI LoRA keys)
+lora_dislike/, state_dislike.pt     the same for the dislike LoRA (sft)
+export/                             merged LoRA files written by the Export LoRA button
 state.pt                            optimizer state, version counters, reference cache, KTO reference point
 samples/<id>.pt                     rated samples: latent (+ shrunk latent), conditioning, mask, label
 index.json                          per-sample metadata (label, trained flag, draw count, margin) and the feedback version

@@ -95,6 +95,13 @@ const I18N = {
         err_cancel_invalid: "This sample cannot be cancelled (earlier generation or correction pair)",
         err_mask_trained: "Already used for training - the mask cannot be changed",
         err_mask_invalid: "The mask of this sample cannot be changed (earlier generation or correction pair)",
+        export_btn: "💾 Export LoRA",
+        export_busy: "Exporting LoRA...",
+        export_ok: "LoRA saved ({reused}rank {rank}, {modules} modules):\n{path}\nMove it to models/loras to use it with a LoRA loader.",
+        export_reused: "already existed, ",
+        export_fail: "LoRA export failed: {err}",
+        err_export_empty: "Nothing to export: no trained LoRA with a non-zero strength yet.",
+        err_export_format: "This LoRA snapshot has a format the export does not support.",
     },
     ko: {
         brush: "브러시",
@@ -168,6 +175,13 @@ const I18N = {
         err_cancel_invalid: "취소할 수 없는 샘플입니다 (이전 생성 또는 수정 쌍)",
         err_mask_trained: "이미 학습에 사용되어 마스크를 바꿀 수 없습니다",
         err_mask_invalid: "마스크를 바꿀 수 없는 샘플입니다 (이전 생성 또는 수정 쌍)",
+        export_btn: "💾 LoRA 내보내기",
+        export_busy: "LoRA 내보내는 중...",
+        export_ok: "LoRA 저장됨 ({reused}rank {rank}, 모듈 {modules}개):\n{path}\nLoRA 로더에서 쓰려면 models/loras 폴더로 옮기세요.",
+        export_reused: "이미 있던 파일, ",
+        export_fail: "LoRA 내보내기 실패: {err}",
+        err_export_empty: "내보낼 것이 없습니다: 강도가 0이 아닌 학습된 LoRA가 아직 없습니다.",
+        err_export_format: "내보내기가 지원하지 않는 형식의 LoRA 스냅샷입니다.",
     },
 };
 
@@ -912,6 +926,66 @@ function onRefineFailed() {
         }
     }
 }
+
+// ---------------------------------------------------------------- Export LoRA button (main node)
+function notify(node, severity, text) {
+    const toast = app.extensionManager?.toast;
+    if (toast?.add) {
+        toast.add({ severity, summary: "Learn From Use", detail: text, life: severity === "error" ? 12000 : 15000 });
+    } else {
+        console.log("[LFU]", text);
+        const w = node.widgets?.find((x) => x.name === "lfu_export");
+        if (w) { const old = w.label; w.label = text.split("\n")[0]; node.setDirtyCanvas?.(true, true);
+            setTimeout(() => { w.label = old; node.setDirtyCanvas?.(true, true); }, 8000); }
+    }
+}
+
+async function exportLora(node) {
+    const val = (name, dflt) => node.widgets?.find((w) => w.name === name)?.value ?? dflt;
+    notify(node, "info", t("export_busy"));
+    try {
+        const r = await api.fetchApi("/learn_from_use/export_lora", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                session: val("session", "default"), storage_dir: val("storage_dir", ""),
+                strength: val("strength", 1), dislike_strength: val("dislike_strength", 1),
+                loss_mode: val("loss_mode", "sft"),
+            }),
+        });
+        const j = await r.json();
+        if (!r.ok) throw new Error(srvErr(j, r.status));
+        notify(node, "success", t("export_ok", { reused: j.reused ? t("export_reused") : "", rank: j.rank,
+            modules: j.modules, path: j.path }));
+    } catch (e) {
+        notify(node, "error", t("export_fail", { err: e.message || e }));
+    }
+}
+
+// The button is added last and marked non-serializable: saved workflows store widget values by position, a
+// serialized button would add an entry and shift/disturb the values of the widgets after it. Both the widget's own
+// `serialize` flag and `options.serialize` are set (different frontend versions read one or the other).
+function addExportButton(node) {
+    if (node.widgets?.some((w) => w.name === "lfu_export")) return;
+    const w = node.addWidget("button", t("export_btn"), null, () => exportLora(node), { serialize: false });
+    w.name = "lfu_export";
+    w.label = t("export_btn");
+    w.serialize = false;
+    w.options = { ...(w.options || {}), serialize: false };
+}
+
+app.registerExtension({
+    name: "learn_from_use.export",
+    async beforeRegisterNodeDef(nodeType, nodeData) {
+        if (nodeData.name !== "LearnFromUse") return;
+        const onNodeCreated = nodeType.prototype.onNodeCreated;
+        nodeType.prototype.onNodeCreated = function () {
+            const r = onNodeCreated?.apply(this, arguments);
+            addExportButton(this);
+            return r;
+        };
+    },
+});
 
 app.registerExtension({
     name: "learn_from_use.feedback",

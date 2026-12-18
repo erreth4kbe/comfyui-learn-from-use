@@ -233,6 +233,28 @@ async def lfu_refine_confirm(request):
     return web.json_response({"ok": True, "pair_id": pair_id, "status": sess.status()})
 
 
+@routes.post("/learn_from_use/export_lora")
+async def lfu_export_lora(request):
+    """Merged LoRA file (main * strength - dislike * dislike_strength) into <session dir>/export/."""
+    from . import export as E
+    try:
+        body = await request.json()
+        sess = S.get_session(str(body.get("session") or "default"), str(body.get("storage_dir") or ""))
+        strength = float(body.get("strength", 1.0))
+        dislike_strength = float(body.get("dislike_strength", 1.0))
+        loss_mode = str(body.get("loss_mode") or "sft")
+    except (ValueError, TypeError) as e:
+        return _bad(f"bad request: {e}")
+    try:
+        res = await asyncio.to_thread(E.export_lora, sess, strength, dislike_strength, loss_mode)
+    except E.ExportError as e:
+        return _bad(str(e), key=e.key)
+    except Exception as e:
+        logging.exception("[LFU] LoRA export failed")
+        return web.json_response({"error": f"export failed: {e}"}, status=500)
+    return web.json_response(res)
+
+
 # ---------------------------------------------------------------- report page
 REPORT_HTML = os.path.join(os.path.dirname(os.path.abspath(__file__)), "report.html")
 _KIND_SIGN = {"like": 1.0, "dislike": -1.0, "pair": 1.0}   # signed margin: positive = label satisfied
