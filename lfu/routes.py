@@ -292,7 +292,7 @@ def _read_report(sess_dir):
                 except ValueError:
                     continue
                 ev = rec.get("event")
-                if ev == "trained" and rec.get("loss_mean") is not None:
+                if ev == "trained" and rec.get("loss_mean") is not None and rec.get("lora") != "dislike":   # dislike LoRA runs are not the main LoRA's history
                     runs.append(_slim_run(rec))
                 elif ev == "feedback":
                     feedback.append({"ts": rec.get("ts"), "label": rec.get("label")})

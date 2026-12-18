@@ -10,6 +10,7 @@ Layout (<user dir>/learn_from_use/<session>/):
     lora/<prefix>_{N:04d}.safetensors  LoRA snapshots (prefix / rolling count set on the main node;
                                 legacy lfu_v{N}.safetensors still recognised)
     state.pt                    optimizer state, versions, KTO EMA
+    lora_dislike/, state_dislike.pt   the same for the dislike LoRA (DislikeLoraView, sft mode)
     samples/<id>.pt             rated samples (latent, cond, mask, label, reason ...)
     index.json                  id -> metadata (label, trained flag, ts ...) + feedback_version
                                 (small addition to the design: avoids loading big .pt files for counts)
@@ -214,11 +215,25 @@ class Session:
         self.refine_candidates: dict = {}   # candidate_id -> dict (insertion ordered, max MAX_REFINE_CANDIDATES)
 
         self._restore()
+        # second LoRA (trained on dislikes, subtracted at generation); shares this session's index and folder
+        self.dislike = DislikeLoraView(self)
+
+    # per-sample bookkeeping keys in the index are prefixed for the dislike LoRA ("dislike_trained" ...)
+    # so that it never collides with the main LoRA's; "" = the main session (keys unchanged)
+    stat_prefix = ""
+    train_labels = None      # None = every label; the dislike view trains only ("dislike", "pair")
+
+    def _k(self, name):
+        return self.stat_prefix + name
 
     # ------------------------------------------------------------------ paths
     @property
     def lora_dir(self):
         return os.path.join(self.dir, "lora")
+
+    @property
+    def state_path(self):
+        return os.path.join(self.dir, "state.pt")
 
     @property
     def samples_dir(self):
@@ -231,6 +246,10 @@ class Session:
     def _restore(self):
         if not os.path.isdir(self.dir):
             return
+        self._restore_index()
+        self._restore_lora()
+
+    def _restore_index(self):
         try:
             idx_path = os.path.join(self.dir, "index.json")
             if os.path.isfile(idx_path):
@@ -241,6 +260,7 @@ class Session:
         except Exception:
             logging.exception("[LFU] failed to read index.json for session %s", self.name)
 
+    def _restore_lora(self):
         latest = self._latest_snapshot()
         if latest is not None:
             ver, path = latest
@@ -252,7 +272,7 @@ class Session:
                 logging.exception("[LFU] failed to load snapshot %s", path)
                 self.lora_sd = None
 
-        state_path = os.path.join(self.dir, "state.pt")
+        state_path = self.state_path
         if os.path.isfile(state_path):
             try:
                 st = torch.load(state_path, map_location="cpu", weights_only=False)
@@ -262,7 +282,7 @@ class Session:
                 self.kto_ema = st.get("kto_ema")
                 self.rank = st.get("rank")
             except Exception:
-                logging.exception("[LFU] failed to read state.pt for session %s", self.name)
+                logging.exception("[LFU] failed to read %s for session %s", os.path.basename(state_path), self.name)
 
         if self.lora_sd is not None:
             logging.info("[LFU] session %s restored: lora v%d, %d feedback items",
@@ -532,13 +552,17 @@ class Session:
     # ------------------------------------------------------------ training set
     def untrained_ids(self):
         with self.lock:
-            items = [(m["ts"], i) for i, m in self.index.items() if not m.get("trained")]
+            items = [(m["ts"], i) for i, m in self.index.items()
+                     if not m.get(self._k("trained")) and self._trains(m)]
         return [i for _, i in sorted(items)]
+
+    def _trains(self, meta):
+        return self.train_labels is None or meta["label"] in self.train_labels
 
     def trained_ids(self, labels=None):
         with self.lock:
             return [i for i, m in self.index.items()
-                    if m.get("trained") and (labels is None or m["label"] in labels)]
+                    if m.get(self._k("trained")) and self._trains(m) and (labels is None or m["label"] in labels)]
 
     def newest_first(self, ids):
         """`ids` sorted by rating time, newest first."""
@@ -563,8 +587,8 @@ class Session:
             out = {}
             for i in ids:
                 m = self.index.get(i, {})
-                ok = m.get("ref_cache_res", 0) == res_key
-                out[i] = [list(e) for e in m.get("ref_cache", [])] if ok else []
+                ok = m.get(self._k("ref_cache_res"), 0) == res_key
+                out[i] = [list(e) for e in m.get(self._k("ref_cache"), [])] if ok else []
             return out
 
     def store_ref_cache(self, caches, invalidate_all=False, res_key=0):
@@ -572,60 +596,62 @@ class Session:
         with self.lock:
             if invalidate_all:
                 for m in self.index.values():
-                    m.pop("ref_cache", None)
-                    m.pop("ref_cache_res", None)
+                    m.pop(self._k("ref_cache"), None)
+                    m.pop(self._k("ref_cache_res"), None)
             for i, entries in caches.items():
                 if i in self.index:
-                    self.index[i]["ref_cache"] = [list(e) for e in entries]
-                    self.index[i]["ref_cache_res"] = res_key
+                    self.index[i][self._k("ref_cache")] = [list(e) for e in entries]
+                    self.index[i][self._k("ref_cache_res")] = res_key
             self._write_index()
 
     # index[id]["margin"] = signed reward margin, smoothed over the sample's training runs (trainer._smooth_margin)
     # (positive = label already satisfied; kto like: r, dislike: -r, pair: DPO margin). Used to pick replay.
     def get_margins(self, ids):
         with self.lock:
-            return {i: self.index.get(i, {}).get("margin") for i in ids}
+            return {i: self.index.get(i, {}).get(self._k("margin")) for i in ids}
 
     def store_margins(self, margins):
         with self.lock:
             for i, m in margins.items():
                 if i in self.index:
-                    self.index[i]["margin"] = float(m)
+                    self.index[i][self._k("margin")] = float(m)
             self._write_index()
 
     # index[id]["n_trained"] = number of runs that actually trained the sample (absent: rated before this existed)
     def get_train_counts(self, ids):
         with self.lock:
-            return {i: self.index.get(i, {}).get("n_trained") for i in ids}
+            return {i: self.index.get(i, {}).get(self._k("n_trained")) for i in ids}
 
     def add_train_counts(self, new_ids, trained_ids):
         """Start counting `new_ids` at 0, then add one run to every counted sample in `trained_ids`."""
         with self.lock:
+            key = self._k("n_trained")
             for i in new_ids:
                 if i in self.index:
-                    self.index[i].setdefault("n_trained", 0)
+                    self.index[i].setdefault(key, 0)
             for i in trained_ids:
-                if "n_trained" in self.index.get(i, {}):
-                    self.index[i]["n_trained"] += 1
+                if key in self.index.get(i, {}):
+                    self.index[i][key] += 1
             self._write_index()
 
     # index[id]["n_draws"] = how often the sample was drawn into a training batch, over all runs (trainer.DRAW_CAP)
     def get_draws(self, ids):
         with self.lock:
-            return {i: int(self.index.get(i, {}).get("n_draws", 0)) for i in ids}
+            return {i: int(self.index.get(i, {}).get(self._k("n_draws"), 0)) for i in ids}
 
     def add_draws(self, draws):
         with self.lock:
             for i, n in draws.items():
                 if i in self.index:
-                    self.index[i]["n_draws"] = int(self.index[i].get("n_draws", 0)) + int(n)
+                    key = self._k("n_draws")
+                    self.index[i][key] = int(self.index[i].get(key, 0)) + int(n)
             self._write_index()
 
     def mark_trained(self, ids, extra=None):
         with self.lock:
             for i in ids:
                 if i in self.index:
-                    self.index[i]["trained"] = True
+                    self.index[i][self._k("trained")] = True
             self._write_index()
             rec = {"event": "trained", "ts": time.time(), "ids": list(ids), "lora_version": self.lora_version}
             if extra:
@@ -661,9 +687,9 @@ class Session:
                 "rank": self.rank,
                 "optimizer": opt_sd,
             }
-            tmp = os.path.join(self.dir, "state.pt.tmp")
+            tmp = self.state_path + ".tmp"
             torch.save(state, tmp)
-            _replace(tmp, os.path.join(self.dir, "state.pt"))
+            _replace(tmp, self.state_path)
 
             keep = int(self.keep_snapshots)
             snaps = snapshot_files(self.lora_dir)
@@ -684,11 +710,59 @@ class Session:
                 "feedback_version": self.feedback_version,
                 "pending": len(self.pending),
                 "feedback_total": len(self.index),
+                "dislike_lora_version": self.dislike.lora_version,
                 "feedback_untrained": untrained,
                 "likes": sum(1 for m in self.index.values() if m["label"] == "like"),
                 "dislikes": sum(1 for m in self.index.values() if m["label"] == "dislike"),
                 "pairs": sum(1 for m in self.index.values() if m["label"] == "pair"),
             }
+
+
+class DislikeLoraView(Session):
+    """The session's second LoRA: trained with the plain sft loss on the disliked images and SUBTRACTED at
+    generation (main + (-w) * this). Usable wherever trainer.train / ensure_adapters take a session.
+    Shares the parent's index, folder, lock, log and settings; owns its LoRA state (version, adapters, optimizer,
+    snapshots in lora_dislike/, state_dislike.pt) and its own per-sample keys ("dislike_trained" ...).
+    Its samples: dislikes, and the ORIGINAL image of every correction pair (the winner goes to the main LoRA)."""
+    stat_prefix = "dislike_"
+    train_labels = ("dislike", "pair")   # a pair item contributes its original (the loser)
+
+    def __init__(self, parent):       # deliberately not Session.__init__: nothing is shared by copying
+        self.parent = parent
+        self.lora_version = 0
+        self.kto_ema = None
+        self.rank = None
+        self.lora_sd = None
+        self.adapters = None
+        self.params = None
+        self.optimizer = None
+        self.opt_state = None
+        self._restore_lora()
+
+    # shared with the parent (read live: the main node sets some of them on the parent each run)
+    name = property(lambda self: self.parent.name + "/dislike")
+    root = property(lambda self: self.parent.root)
+    dir = property(lambda self: self.parent.dir)
+    lock = property(lambda self: self.parent.lock)
+    index = property(lambda self: self.parent.index)
+    feedback_version = property(lambda self: self.parent.feedback_version)
+    lora_prefix = property(lambda self: self.parent.lora_prefix)
+    keep_snapshots = property(lambda self: self.parent.keep_snapshots)
+    train_resolution = property(lambda self: self.parent.train_resolution)
+
+    @property
+    def lora_dir(self):
+        return os.path.join(self.dir, "lora_dislike")
+
+    @property
+    def state_path(self):
+        return os.path.join(self.dir, "state_dislike.pt")
+
+    def _write_index(self):
+        self.parent._write_index()
+
+    def append_log(self, record: dict):
+        self.parent.append_log({**record, "lora": "dislike"})
 
 
 def _tree_to_cpu(obj):

@@ -61,39 +61,28 @@ class LearnFromUse:
                 "session": ("STRING", {"default": "default", "tooltip": "Session name; LoRA/feedback are stored under this name."}),
                 "enabled": ("BOOLEAN", {"default": True, "tooltip": "Off: model passes through, no LoRA, no training."}),
                 "strength": ("FLOAT", {"default": 1.0, "min": -10.0, "max": 10.0, "step": 0.05,
-                                       "tooltip": "LoRA strength at generation time (0 = off)."}),
+                                       "tooltip": "LoRA strength at generation time (0 = off). The dislike LoRA has its "
+                                                          "own dislike_strength."}),
                 "train_steps": ("INT", {"default": 10, "min": 1, "max": 500,
-                                        "tooltip": "Optimizer steps run before generation when new feedback exists. "
-                                                   "sft: each sample is trained only up to a fixed amount in total (a "
-                                                   "correction pair about 10 steps, a like about 25), after that it "
-                                                   "is kept on record only. kto: no such limit; samples already "
-                                                   "learned are replayed less often."}),
+                                        "tooltip": "Optimizer steps per run when there is new feedback. sft: shared 50/50 "
+                                                          "with the dislike LoRA when both got new feedback (time per run "
+                                                          "unchanged); each sample is trained only up to a cap (pair about 10 "
+                                                          "steps, like/dislike about 25), then kept on record. kto: no cap; "
+                                                          "learned samples are replayed less."}),
                 "learning_rate": ("FLOAT", {"default": 3e-4, "min": 1e-7, "max": 1e-2, "step": 1e-6}),
                 "rank": ("INT", {"default": 16, "min": 1, "max": 128, "tooltip": "Only used when the session is first created."}),
-                "loss_mode": (["sft", "kto", "sft+dislike"], {"default": "sft",
-                                               "tooltip": "sft (recommended): learns from correction pairs (the "
-                                                          "corrected image only) and likes. Paint a mask over the "
-                                                          "part you liked - a like without a mask also copies "
-                                                          "unrelated details. Dislikes are recorded with their mask "
-                                                          "but not trained: in tests (2026-12) training on them "
-                                                          "damaged the image or got in the way of the likes, since a "
-                                                          "dislike does not say what to draw instead - make a "
-                                                          "correction pair to fix a flaw. kto (experimental): trains "
-                                                          "likes and dislikes with KTO and pairs as Diffusion-DPO "
-                                                          "(winner vs. loser). sft+dislike (experimental): sft "
-                                                          "for likes and pairs, and dislikes gently push away "
-                                                          "from the disliked image (set beta to about 50). In "
-                                                          "closed-loop tests (2026-12-18) neither experimental "
-                                                          "mode beat sft: kto barely learned corrections at a low "
-                                                          "learning rate and broke the texture at 3e-4; "
-                                                          "sft+dislike damaged the texture and blocked "
-                                                          "corrections."}),
+                "loss_mode": (["sft", "kto"], {"default": "sft",
+                                               "tooltip": "sft (recommended): likes and correction pairs train the main LoRA "
+                                                          "(pairs: the corrected image); dislikes and the originals of pairs train "
+                                                          "a separate dislike LoRA that is subtracted at generation "
+                                                          "(dislike_strength). Paint a mask over the part you mean; without a mask "
+                                                          "the whole image counts. kto (experimental): likes/dislikes with KTO and "
+                                                          "pairs with Diffusion-DPO in one LoRA; in tests it barely learned "
+                                                          "corrections at a low learning rate and broke the texture at 3e-4."}),
                 "beta": ("FLOAT", {"default": 5.0, "min": 0.1, "max": 500.0, "step": 0.1,
-                                   "tooltip": "KTO/DPO beta. r = beta * log(e_ref / e_lora), where e is the relative error "
-                                              "(scale-independent). Units differ from the definition before "
-                                              "2026-12-10 (absolute error difference, 1000). The measured log ratio "
-                                              "is about 0.005, so 5 is a weak signal - tune 50-100 while watching "
-                                              "the report's saturated ratio (keep it below 30%)."}),
+                                   "tooltip": "kto only: KTO/DPO beta, r = beta * log(e_ref / e_lora) on the relative "
+                                                          "error. The measured log ratio is about 0.005, so 5 is a weak signal - "
+                                                          "tune 50-100 while keeping the report's saturated ratio below 30%."}),
                 "replay": ("INT", {"default": 4, "min": 0, "max": 64,
                                    "tooltip": "Older feedback items mixed into each training run."}),
             },
@@ -126,12 +115,14 @@ class LearnFromUse:
                                                       "location is <storage_dir>/<session>/. When empty, the default "
                                                       "path (<ComfyUI user>/learn_from_use) is used."}),
                 "anchor_weight": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 10.0, "step": 0.05,
-                                            "tooltip": "For samples with a mask (kto): loss weight that keeps the area "
-                                                       "outside the mask from drifting away from the prediction of "
-                                                       "the LoRA as it was at the start of this training run (relative "
-                                                       "to the previous LoRA, not the original model - what was "
-                                                       "already learned is not undone). Stops a local correction "
-                                                       "from degrading the whole image. 0 = off."}),
+                                            "tooltip": "kto only: for samples with a mask, loss weight that keeps the area "
+                                                          "outside the mask close to the LoRA as it was at the start of this run, "
+                                                          "so a local correction does not degrade the whole image. 0 = off."}),
+                "dislike_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 5.0, "step": 0.05,
+                                               "tooltip": "sft only: weight of the dislike LoRA subtracted at generation; 0 = off. "
+                                                          "1.0 was clean in tests on a repeated flaw, 2.0 began to change the "
+                                                          "concept; the dislike LoRA grows as dislikes accumulate - lower it if "
+                                                          "images drift."}),
             },
         }
 
@@ -150,16 +141,16 @@ class LearnFromUse:
     @classmethod
     def IS_CHANGED(cls, model=None, session="default", enabled=True, strength=1.0, train_steps=10,
                    learning_rate=3e-4, rank=16, loss_mode="sft", beta=5.0, replay=4, storage_dir="",
-                   force_train=False, anchor_weight=1.0, **kwargs):
+                   force_train=False, anchor_weight=1.0, dislike_strength=1.0, **kwargs):
         if force_train and enabled:
             return float("nan")   # NaN != NaN -> re-executes on every queue
         s = S.get_session(session, storage_dir or "")
         return f"{s.feedback_version}|{S.sanitize_name(session)}|{s.dir}|{enabled}|{strength}|{train_steps}|" \
-               f"{learning_rate}|{rank}|{loss_mode}|{beta}|{replay}|{anchor_weight}"
+               f"{learning_rate}|{rank}|{loss_mode}|{beta}|{replay}|{anchor_weight}|{dislike_strength}"
 
     def run(self, model, session, enabled, strength, train_steps, learning_rate, rank, loss_mode, beta, replay,
             storage_dir="", force_train=False, train_resolution=512, lora_name=S.DEFAULT_LORA_PREFIX,
-            keep_snapshots=S.KEEP_SNAPSHOTS, sampling_model=None, anchor_weight=1.0):
+            keep_snapshots=S.KEEP_SNAPSHOTS, sampling_model=None, anchor_weight=1.0, dislike_strength=1.0):
         # model = training base (raw); sampling_model = what generation runs on (e.g. + turbo LoRA)
         gen = sampling_model if sampling_model is not None else model
         if sampling_model is not None and getattr(sampling_model, "model", None) is not getattr(model, "model", None):
@@ -172,12 +163,33 @@ class LearnFromUse:
         if not enabled:
             return (gen, {"session": sess.name, "lora_version": sess.lora_version}, trainer.build_base_model(gen))
 
-        if sess.untrained_ids() or force_train:
-            trainer.train(model, sess, train_steps=train_steps, learning_rate=learning_rate, rank=rank,
-                          loss_mode=loss_mode, beta=beta, replay=replay, force=bool(force_train),
+        sft = loss_mode == "sft"
+        main_steps, main_force, dis_steps, dis_force, dis_run = int(train_steps), bool(force_train), 0, False, False
+        if sft:
+            # The steps of one run are shared between the main LoRA and the dislike LoRA, so the training time per
+            # generation stays the same as before the dislike LoRA existed.
+            main_new = any(sess.label_of(i) in ("like", "pair") for i in sess.untrained_ids())
+            dis_new = bool(sess.dislike.untrained_ids())
+            if main_new and dis_new:
+                dis_steps = int(train_steps) // 2
+            elif dis_new:
+                dis_steps = int(train_steps)
+                main_force = False   # the main session only consumes the dislikes here (no steps)
+            elif force_train and any(m["label"] in ("dislike", "pair") for m in list(sess.index.values())):
+                dis_steps, dis_force = int(train_steps) // 2, True
+            dis_run = dis_steps > 0 and (dis_new or dis_force)
+            if dis_run and dis_steps < int(train_steps):
+                main_steps = int(train_steps) - dis_steps
+        if sess.untrained_ids() or main_force:
+            trainer.train(model, sess, train_steps=main_steps, learning_rate=learning_rate, rank=rank,
+                          loss_mode=loss_mode, beta=beta, replay=replay, force=main_force,
+                          train_resolution=int(train_resolution or 0), anchor_weight=float(anchor_weight))
+        if sft and dis_run:
+            trainer.train(model, sess.dislike, train_steps=dis_steps, learning_rate=learning_rate, rank=rank,
+                          loss_mode="sft", beta=beta, replay=replay, force=dis_force,
                           train_resolution=int(train_resolution or 0), anchor_weight=float(anchor_weight))
 
-        out = trainer.build_inference_model(gen, sess, strength)
+        out = trainer.build_inference_model(gen, sess, strength, float(dislike_strength) if sft else 0.0)
         return (out, {"session": sess.name, "lora_version": sess.lora_version}, trainer.build_base_model(gen))
 
 

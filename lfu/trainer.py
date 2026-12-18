@@ -53,8 +53,6 @@ EXPERIMENT_DEFAULTS = {
     "use_mask": True,          # False: loss over the whole image, masks ignored
     "diff_mask": 1.0,          # pairs: weight the mask by (|winner - loser| / its 95th percentile) ^ this (0 = off)
     "batch_size": 2,           # 0 = automatic
-    "dislike_weight": 1.0,     # sft+dislike only: strength of the dislike term (on top of the class balance)
-    "dislike_stop": 2.0,       # sft+dislike only: a draw whose reward is already below -this gives no push (0 = off)
     "new_per_run": 0,          # take only the oldest N new items per run (0 = all): feedback arriving one by one;
                                # only forced runs train then, so that test renders in between do not
 }
@@ -64,7 +62,8 @@ EXPERIMENT_DEFAULTS = {
 # last-block / area rules, sft anchor, unmasked loss): older experiment.json files may still name them
 REMOVED_EXPERIMENT_KEYS = {"last_block_sigma", "grad_balance", "area_shift", "unmasked_weight", "unmasked_prob",
                            "mask_norm", "sft_anchor", "sft_anchor_relative", "pair_loss", "pair_weight", "win_weight",
-                           "pair_margin", "probe", "stop_ratio", "progress", "pair_sigma_floor"}
+                           "pair_margin", "probe", "stop_ratio", "progress", "pair_sigma_floor",
+                           "dislike_weight", "dislike_stop"}
 
 
 def load_experiment(session):
@@ -141,28 +140,38 @@ def _ckpt_unpatch(m):
 
 class _LFUBypassHook(BypassForwardHook):
     """Reuses BypassForwardHook.__init__ (adapter shape info) and its weight-move helper; inject/eject use a
-    forward hook handle. original_forward is never set."""
+    forward hook handle. original_forward is never set.
+    `extras`: more _LFUBypassHook objects on the same module (never injected themselves) whose adapters are
+    added in the same forward hook - the dislike LoRA with a negative multiplier next to the main LoRA."""
     handle = None
     active = False
+    extras = ()
+
+    def _move_to_device(self):
+        dtype = getattr(getattr(self.module, "weight", None), "dtype", None)
+        if dtype not in (torch.float32, torch.float16, torch.bfloat16):
+            dtype = None
+        p = next((q for q in self.adapter.parameters() if q.ndim > 0), None)
+        if p is not None and p.dtype == torch.float32:
+            dtype = None             # fp32 experiment: never round the training weights down
+        self._move_adapter_weights_to_device(comfy.model_management.get_torch_device(), dtype)
 
     def inject(self):
         cur = getattr(self.module, "_lfu_hook", None)
         if cur is not None and cur is not self:
             cur.eject()                                  # never two LFU LoRAs on one module
         if self.handle is None:
-            dtype = getattr(getattr(self.module, "weight", None), "dtype", None)
-            if dtype not in (torch.float32, torch.float16, torch.bfloat16):
-                dtype = None
-            p = next((q for q in self.adapter.parameters() if q.ndim > 0), None)
-            if p is not None and p.dtype == torch.float32:
-                dtype = None             # fp32 experiment: never round the training weights down
-            self._move_adapter_weights_to_device(comfy.model_management.get_torch_device(), dtype)
+            self._move_to_device()
+            for ex in self.extras:
+                ex._move_to_device()
             self.handle = self.module.register_forward_hook(self._lora_hook, with_kwargs=True)
         if not getattr(self.module, "_lfu_forced", False):
             self.module._lfu_prev_force = getattr(self.module, "comfy_force_forward", False)
             self.module.comfy_force_forward = True
             self.module._lfu_forced = True
         self.adapter.multiplier = self.multiplier       # adapters are shared between sets (training 1.0 / strength)
+        for ex in self.extras:
+            ex.adapter.multiplier = ex.multiplier
         self.active = True
         self.module._lfu_hook = self
 
@@ -183,10 +192,16 @@ class _LFUBypassHook(BypassForwardHook):
         if not self.active:
             return None
         x = args[0] if args else next(iter(kwargs.values()))
+        y = self._apply(x, out, out)
+        for ex in self.extras:
+            y = ex._apply(x, out, y)     # out + h_main(x) + h_extra(x): each adapter sees the original output
+        return y
+
+    def _apply(self, x, out, y):
         w = self.adapter.lora_down.weight if hasattr(self.adapter, "lora_down") else None
         if w is not None and w.dtype == torch.float32 and x.dtype != torch.float32:
-            return self.adapter.g(out + self.adapter.h(x.float(), out).to(out.dtype))
-        return self.adapter.g(out + self.adapter.h(x, out))
+            return self.adapter.g(y + self.adapter.h(x.float(), out).to(out.dtype))
+        return self.adapter.g(y + self.adapter.h(x, out))
 
 
 class _LFUHookSet:
@@ -209,18 +224,25 @@ class _LFUHookSet:
             self.activate()
 
 
-def _make_hook_set(model_module, adapters, strength):
+def _make_hook_set(model_module, adapters, strength, extra=None):
     """adapters: {weight key ('...weight' or module key): adapter} -> _LFUHookSet (not injected yet).
-    Mirrors BypassInjectionManager.create_injections, with the stack-safe hook class."""
+    Mirrors BypassInjectionManager.create_injections, with the stack-safe hook class.
+    extra: [(adapters, multiplier), ...] - further LoRAs applied in the same hook per module (the dislike LoRA,
+    multiplier negative). adapters may be None when only the extras apply."""
     finder = BypassInjectionManager()
+    layers = {}      # module key -> [(adapter, multiplier)] (main first)
+    for ads, mult in [(adapters, strength)] + list(extra or []):
+        for key, ad in (ads or {}).items():
+            layers.setdefault(key[:-7] if key.endswith(".weight") else key, []).append((ad, mult))
     hooks = []
-    for key, ad in adapters.items():
-        mkey = key[:-7] if key.endswith(".weight") else key
+    for mkey, parts in layers.items():
         module = finder._get_module_by_key(model_module, mkey)
         if module is None or not hasattr(module, "weight"):
             logging.warning("[LFU] adapter target not found: %s", mkey)
             continue
-        hooks.append(_LFUBypassHook(module, ad, multiplier=strength))   # sets adapter.multiplier = strength
+        hook = _LFUBypassHook(module, parts[0][0], multiplier=parts[0][1])   # sets adapter.multiplier
+        hook.extras = [_LFUBypassHook(module, ad, multiplier=m) for ad, m in parts[1:]]
+        hooks.append(hook)
     return _LFUHookSet(hooks)
 TRAIN_DTYPE = torch.bfloat16
 # find_modules_at_depth counts the diffusion model itself as depth 1 (nodes_train.py:461-466), so
@@ -368,18 +390,28 @@ def _set_multiplier(session, value):
         ad.multiplier = value
 
 
-def build_inference_model(model, session, strength):
-    """model.clone() with the session's adapters injected in bypass mode (no grad needed)."""
+def _inference_adapters(model, session, strength):
+    """The session's adapters ready for generation, or None (strength 0, nothing learned yet)."""
     if strength == 0:
-        return model
+        return None
     if session.adapters is None:
         if session.lora_sd is None:
-            return model  # nothing learned yet
+            return None  # nothing learned yet
         ensure_adapters(session, model, session.rank or 8)
-    if not session.adapters:
+    return session.adapters or None
+
+
+def build_inference_model(model, session, strength, dislike_strength=0.0):
+    """model.clone() with the session's adapters injected in bypass mode (no grad needed).
+    dislike_strength > 0: the dislike LoRA (session.dislike) is subtracted with that weight, in the same hook:
+    out + strength * h_main(x) - dislike_strength * h_dislike(x)."""
+    main = _inference_adapters(model, session, strength)
+    neg = _inference_adapters(model, session.dislike, dislike_strength)
+    if main is None and neg is None:
         return model
     m = model.clone()
-    hs = _make_hook_set(m.model, session.adapters, strength)
+    hs = _make_hook_set(m.model, main, strength,
+                        extra=[(neg, -float(dislike_strength))] if neg is not None else None)
     m.set_injections("learn_from_use", [comfy.patcher_extension.PatcherInjection(
         inject=hs.activate, eject=hs.deactivate)])
 
@@ -403,10 +435,8 @@ class LFUTrainSampler(TrainSampler):
 
     def __init__(self, *, session, mode, beta, labels, masks, ids, must_idx, ref_cache, profile=False,
                  kinds=None, lose_latents=None, w_like=1.0, w_dislike=1.0, anchor_weight=1.0,
-                 start_params=None, exp=None, push_dislikes=False, **kwargs):
+                 start_params=None, exp=None, **kwargs):
         super().__init__(None, **kwargs)
-        self.push_dislikes = bool(push_dislikes)   # sft+dislike: likes and pairs as in sft, dislikes pushed away
-        self.push_log = [0, 0]    # sft+dislike: dislike draws, of which stopped (no push)
         # kinds: per dataset index "like" / "dislike" / "pair"; lose_latents: dataset index -> loser latent
         # (already through process_latent_in, same shape as the winner) for "pair" items.
         self.kinds = kinds if kinds is not None else ["like" if l > 0 else "dislike" for l in labels]
@@ -483,10 +513,7 @@ class LFUTrainSampler(TrainSampler):
         return sigma, random.getrandbits(31), None
 
     def _anchor_on(self, idx):
-        return (self.mode == "kto" or self._is_push(idx)) and self.anchor_weight > 0 and self.masks[idx] is not None
-
-    def _is_push(self, idx):
-        return self.push_dislikes and self.kinds[idx] == "dislike"
+        return self.mode == "kto" and self.anchor_weight > 0 and self.masks[idx] is not None
 
     @staticmethod
     def _cache_add(entries, item):
@@ -609,23 +636,6 @@ class LFUTrainSampler(TrainSampler):
         """Per-sample sft loss [B] from the squared x0 error (mask-weighted mean; "velocity" = / sigma^2)."""
         e = self._reduce(err, indicies)
         return e / sigmas.detach().float().reshape(-1) ** 2 if self.exp["loss_space"] == "velocity" else e
-
-    def _push_term(self, e_theta, e_ref, pred, x0, k, idx):
-        """sft+dislike: KTO's undesirable term (reference point z = 0) for one dislike + the outside-mask anchor.
-        Returns (term, r). r = beta * log(e_ref / e_theta) falls below 0 as the LoRA moves away from the image."""
-        r = self.beta * (math.log(max(e_ref, 1e-8)) - torch.log(e_theta.clamp_min(1e-8)))
-        self.push_log[0] += 1
-        stop = float(self.exp["dislike_stop"])
-        if stop > 0 and r.item() < -stop:
-            self.push_log[1] += 1
-            return 0.0 * e_theta, r          # far enough: neither pushed nor anchored
-        term = self.w_dislike * float(self.exp["dislike_weight"]) * torch.sigmoid(r)
-        if k in self._base_preds:
-            anc = self._anchor(pred, self._base_preds[k], x0, idx)
-            term = term + self.anchor_weight * anc
-            self.anchor_log.setdefault(self.ids[idx], []).append(anc.item())
-            self.anchor_vals.append(anc.item())
-        return term, r
 
     def _outside_mask(self, e, idx):
         """1 - mask at latent resolution, broadcast to e ([C,(T,),H,W]); None if (almost) nothing is outside."""
@@ -775,12 +785,8 @@ class LFUTrainSampler(TrainSampler):
         if kto:
             for p in pairs:
                 p["ew_ref"], p["el_ref"] = self._pair_ref(model_wrap, p, cond, extra_args, dataset_size)
-        push = [] if kto else [k for k, idx in enumerate(s_idx) if self._is_push(idx)]
-        if push:
-            e_ref = dict(zip(push, self._ref_errors(model_wrap, xt, s_sig, x0, cond, s_idx, extra_args,
-                                                    dataset_size, push)))
         self._base_preds = {}
-        if single_pos and (kto or push):
+        if single_pos and kto:
             self._base_preds = self._anchor_bases(model_wrap, xt, s_sig, cond, s_idx, extra_args, dataset_size)
         pair_bases = {}   # position in `pairs` -> start-of-run prediction on the winner's noisy input
         if pairs and kto:
@@ -799,12 +805,6 @@ class LFUTrainSampler(TrainSampler):
             e_theta = self._reduce((pred - x0) ** 2, s_idx)
             if not kto:
                 term = self._sft_loss((pred - x0) ** 2, s_sig, s_idx)
-                if push:
-                    term = list(term.unbind())
-                    for k in push:
-                        term[k], r = self._push_term(e_theta[k], e_ref[k], pred[k], x0[k], k, s_idx[k])
-                        self.r_log.setdefault(self.ids[s_idx[k]], []).append(r.item())
-                    term = torch.stack(term)
                 parts.append(term)
             else:
                 r = self.beta * (torch.log(e_ref.clamp_min(1e-8)) - torch.log(e_theta.clamp_min(1e-8)))
@@ -833,7 +833,7 @@ class LFUTrainSampler(TrainSampler):
                     self.r_log.setdefault(self.ids[idx], []).append(r[k].item())
             for k, idx in enumerate(s_idx):
                 self.stats.setdefault(self.ids[idx], []).append(
-                    (e_theta[k].item(), None if e_ref is None else float(e_ref[k]) if kto else e_ref.get(k))
+                    (e_theta[k].item(), None if e_ref is None else float(e_ref[k]))
                 )
 
         for j, p in enumerate(pairs):
@@ -1084,6 +1084,10 @@ def train(model, session, *, train_steps, learning_rate, rank, loss_mode, beta, 
     """Run exactly `train_steps` optimizer steps on not-yet-trained feedback (+ replay).
     force=True: train even without new feedback, on already-trained feedback only (benchmark / extra pass).
     Returns a stats dict, or None if there was nothing to train."""
+    if loss_mode == "sft+dislike":      # removed mode (an old saved workflow / script)
+        logging.warning("[LFU] loss_mode sft+dislike was removed (dislikes train a separate dislike LoRA in sft); "
+                        "using sft")
+        loss_mode = "sft"
     new_ids = session.untrained_ids()
     new_per_run = int(load_experiment(session)["new_per_run"])
     if new_per_run > 0:
@@ -1098,12 +1102,14 @@ def train(model, session, *, train_steps, learning_rate, rank, loss_mode, beta, 
                         "values saturate the sigmoids - watch saturated_frac in the report", beta)
 
     # "pair" = D4 inpaint-correction pairs: usable in both modes (kto: Diffusion-DPO, sft: winner only)
-    # "sft+dislike" = sft for likes and pairs + KTO's undesirable term for dislikes
-    push_dislikes = loss_mode == "sft+dislike"
-    if push_dislikes and beta < 20:
-        logging.warning("[LFU] sft+dislike with beta=%s: the push on dislikes stops late; in tests beta 5 made images "
-                        "hazy and damaged their texture, beta 50 did not", beta)
     labels_ok = ("like", "pair") if loss_mode == "sft" else ("like", "dislike", "pair")
+    if session.train_labels is not None:
+        # the dislike LoRA (session.dislike): plain sft on the disliked images, exactly like likes - mask when
+        # present, whole image otherwise; kinds/labels only matter to kto, not to _sft_loss.
+        # A pair item trains on its LOSER latent (the original), see the swap below.
+        if loss_mode != "sft":
+            raise ValueError("[LFU] the dislike LoRA is trained with loss_mode=sft only")
+        labels_ok = tuple(session.train_labels)
     train_new = [i for i in new_ids if session.label_of(i) in labels_ok]
     if new_ids and not train_new and not force:
         # sft with only dislikes: nothing to learn from, consume them so we do not retry forever
@@ -1135,11 +1141,7 @@ def train(model, session, *, train_steps, learning_rate, rank, loss_mode, beta, 
     n_dislike = len(session.trained_ids(labels=("dislike",))) + sum(1 for i in session.untrained_ids()
                                                                     if session.label_of(i) == "dislike")
     w_like = max(0.2, min(1.0, n_dislike / n_like)) if n_like else 1.0
-    n_good = n_like
-    if push_dislikes:      # pairs are pulled towards like the likes, so they count on that side
-        n_good += len(session.trained_ids(labels=("pair",))) + sum(1 for i in session.untrained_ids()
-                                                                   if session.label_of(i) == "pair")
-    w_dislike = max(0.2, min(1.0, n_good / n_dislike)) if n_dislike else 1.0
+    w_dislike = max(0.2, min(1.0, n_like / n_dislike)) if n_dislike else 1.0
 
     t0 = time.time()
     exp = load_experiment(session)
@@ -1183,6 +1185,13 @@ def train(model, session, *, train_steps, learning_rate, rank, loss_mode, beta, 
             for k, lose in lose_raw.items():
                 if masks[k] is not None:
                     masks[k] = _diff_mask(masks[k], lat_list[k], lose, float(exp["diff_mask"]))
+        if session.train_labels is not None:
+            # dislike LoRA: a pair's original is the sft target (the diff_mask above already weighted the pair's
+            # mask by where the original differs from the correction); no winner, no DPO path
+            for k, lose in lose_raw.items():
+                lat_list[k] = lose
+                kinds[k] = "dislike"
+            lose_raw = {}
         must_idx = list(range(len(train_new)))
         shapes = {tuple(l.shape) for l in lat_list}
         multires = len(shapes) > 1
@@ -1236,7 +1245,7 @@ def train(model, session, *, train_steps, learning_rate, rank, loss_mode, beta, 
         seed = (int(time.time() * 1000) + session.lora_version * 7919) % (2**31)
 
         sampler = LFUTrainSampler(
-            session=session, mode="sft" if push_dislikes else loss_mode, push_dislikes=push_dislikes, beta=beta,
+            session=session, mode=loss_mode, beta=beta,
             labels=labels, masks=masks, ids=ids,
             kinds=kinds, lose_latents=lose_latents,
             w_like=w_like, w_dislike=w_dislike, anchor_weight=anchor_weight, start_params=backup, exp=exp,
@@ -1386,8 +1395,6 @@ def train(model, session, *, train_steps, learning_rate, rank, loss_mode, beta, 
          "timing": timing, "reward": "log_ratio",
          "saturated_frac": sampler.sat_n / sampler.sat_total if sampler.sat_total else None,
          "w_like": w_like, "w_dislike": w_dislike, "n_like": n_like, "n_dislike": n_dislike,
-         "dislike_draws": sampler.push_log[0] if push_dislikes else None,
-         "dislike_stopped": sampler.push_log[1] if push_dislikes else None,
          "anchor_weight": anchor_weight, "rank": int(rank), "train_resolution": res_key,
          "loss_first": losses[0], "loss_last": losses[-1], **lora_stats,
          "experiment": exp,

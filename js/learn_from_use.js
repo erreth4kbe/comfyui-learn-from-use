@@ -56,8 +56,8 @@ const I18N = {
         rate_tip_new: "Submits immediately. The mask can still be edited after submitting (until it is trained)",
         rate_tip_cancel: "Press again to cancel the submission (only until it is learned on the next generation)",
         rate_tip_none: "Cannot be cancelled",
-        status_line: "LoRA v{v} · {untrained} untrained · 👍{likes} · pairs {pairs}",
-        status_title: "Session {session}\nStorage: {dir}\nTotal feedback: {total}",
+        status_line: "LoRA v{v} · {untrained} untrained · 👍{likes} 👎{dislikes} 🎨{pairs}",
+        status_title: "Session {session}\nStorage: {dir}\nTotal feedback: {total}\n👍 Like · 👎 Dislike · 🎨 Correction pair",
         status_fail: "Status check failed: {err}",
         mask_saving: "Saving mask…",
         mask_changed: "Mask updated",
@@ -131,8 +131,8 @@ const I18N = {
         rate_tip_new: "누르면 바로 제출됩니다. 마스크는 제출 뒤에도 (학습 전까지) 고칠 수 있습니다",
         rate_tip_cancel: "다시 누르면 제출 취소 (다음 생성에서 학습되기 전까지만)",
         rate_tip_none: "취소할 수 없습니다",
-        status_line: "LoRA v{v} · 미학습 {untrained} · 👍{likes} · 교정 페어 {pairs}",
-        status_title: "세션 {session}\n저장 위치: {dir}\n피드백 총 {total}개",
+        status_line: "LoRA v{v} · 미학습 {untrained} · 👍{likes} 👎{dislikes} 🎨{pairs}",
+        status_title: "세션 {session}\n저장 위치: {dir}\n피드백 총 {total}개\n👍 좋아요 · 👎 싫어요 · 🎨 교정 페어",
         status_fail: "상태 조회 실패: {err}",
         mask_saving: "마스크 저장 중…",
         mask_changed: "마스크 변경됨",
@@ -426,8 +426,9 @@ function ensurePanel(node) {
     return state;
 }
 
-// Dislike = record only in sft (the default): stored with its mask, not trained. In tests (2026-12) training on
-// dislikes damaged the image or got in the way of the likes; the kto loss mode still trains them.
+// Dislike in sft (the default): stored with its mask and trained into a separate dislike LoRA (plain sft loss) that
+// is subtracted at generation (dislike_strength). Training them into the main LoRA damaged the image or got in the
+// way of the likes (2026-12 tests); the kto loss mode still trains them in the main LoRA.
 const SHOW_DISLIKE = true;
 const LIKE_RADIUS = SHOW_DISLIKE ? "6px 0 0 6px" : "6px";
 

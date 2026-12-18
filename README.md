@@ -17,11 +17,11 @@ It is not a training tool. It is a way to nudge a model toward your taste by usi
 - **Immediate submit.** Clicking Like submits at once. Clicking it again cancels the submission (until the sample has been trained).
 - **Mask editing until trained.** You can change the mask of a submitted sample while it is still waiting to be trained. An empty mask means the whole image.
 - **Inpaint correction to correction pair.** Paint a mask, generate a corrected candidate, confirm it: the corrected image is learned in the masked region, most strongly where it really differs from the original.
-- **Dislike = record only.** In the default `sft` mode a dislike is stored with its mask but not trained: in tests, training on dislikes either damaged the image or got in the way of the likes, since a dislike does not say what to draw instead. To fix a flaw, make a correction pair.
+- **Dislikes (and originals of correction pairs) train a separate dislike LoRA.** In the default `sft` mode a dislike is stored with its mask and trained with the plain `sft` loss into its own LoRA (`lora_dislike/`; it also learns the original of every correction pair, with the pair's mask, while the corrected image goes to the main LoRA), which is subtracted at generation (`dislike_strength`, default 1.0). Training dislikes into the main LoRA either damaged the image or got in the way of the likes (a dislike does not say what to draw instead); subtracting a separate LoRA did neither. Test basis (2026-12-18): on a black-door test the subtraction removed most black doors with clean texture and kept a like LoRA's effect; strength 2 began to change the concept. Not tested with many different flaws mixed - the dislike LoRA grows as dislikes accumulate, so lower `dislike_strength` if images drift. The steps of a run are shared between the two LoRAs when both have new feedback. To fix a flaw with a target, make a correction pair.
 - **Per-sample training limit (`sft`).** Each sample is drawn into training only up to a fixed number of times over all runs (a correction pair about 10 steps, a like about 25), then kept on record only. `kto` has no such limit; it replays samples it has already learned less often.
 - **Sharp training targets.** With a VAE connected to the feedback node, each image is shrunk to the training resolution and encoded again (shrinking the latent itself blurs the target and the LoRA learns the blur).
 - **Replay with priority.** Each run mixes in older samples; little-trained ones are picked more often.
-- **Training objectives.** `sft` (default) learns the liked or corrected image. `kto` (experimental) trains likes and dislikes with KTO and pairs as region Diffusion-DPO. `sft+dislike` (experimental) is `sft` plus KTO's dislike term; set `beta` to about 50. In closed-loop tests (2026-12-18) neither experimental mode beat `sft`: `kto` either barely learned corrections (low learning rate) or broke the texture (3e-4), and `sft+dislike` damaged the texture and blocked corrections.
+- **Training objectives.** `sft` (default) learns the liked or corrected image. `kto` (experimental) trains likes and dislikes with KTO and pairs as region Diffusion-DPO. In closed-loop tests (2026-12-18) `kto` did not beat `sft`: it either barely learned corrections (low learning rate) or broke the texture (3e-4).
 - **Corrections drawn without the LoRA.** The feedback node switches the learned LoRA off while it inpaints a correction (`correct_with_lora`, off by default). A correction drawn with the LoRA becomes a training target that carries the LoRA's own look, and in closed-loop tests this fed back into wrinkled, embossed textures within 25-35 cycles; drawn without it the texture stayed close to the original while the corrections were still learned.
 - **Raw-model / turbo-model split.** Train against the raw model and generate on a speed-up (turbo) variant.
 - **A/B output.** A third output, `model_without_lora`, is the generation model with the learned LoRA switched off, for side-by-side comparison.
@@ -69,7 +69,7 @@ Outputs: `model` (generation model + learned LoRA), `session` (handle for the fe
 | `train_steps` | 10 | Optimizer steps per run that has new feedback. |
 | `learning_rate` | 3e-4 | AdamW learning rate. |
 | `rank` | 16 | LoRA rank. Only used when the session is first created. |
-| `loss_mode` | `sft` | `sft` (likes and correction pairs), `kto` or `sft+dislike` (both experimental, see above). |
+| `loss_mode` | `sft` | `sft` (likes and correction pairs, plus the dislike LoRA) or `kto` (experimental, see above). |
 | `beta` | 5.0 | `kto` only: scale of the KTO/DPO reward. See [tuning notes](#tuning-notes). |
 | `replay` | 4 | Older samples mixed into each run. |
 | `sampling_model` (optional) | | Generation model, e.g. raw model + turbo LoRA. If empty, the LoRA is attached to `model`. |
@@ -79,6 +79,7 @@ Outputs: `model` (generation model + learned LoRA), `session` (handle for the fe
 | `keep_snapshots` (optional) | 5 | Rolling number of LoRA files kept. 0 keeps all. |
 | `storage_dir` (optional) | `<ComfyUI user>/learn_from_use` | Where session folders are stored. |
 | `anchor_weight` (optional) | 1.0 | `kto` only: keeps the area outside a mask close to the start of the run. 0 turns it off. |
+| `dislike_strength` (optional) | 1.0 | `sft` only: weight with which the dislike LoRA is subtracted at generation. 0 turns it off. |
 
 ### Learn From Use (Feedback) (`LearnFromUseFeedback`)
 

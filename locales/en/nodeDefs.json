@@ -11,19 +11,20 @@
         "tooltip": "Off: model passes through, no LoRA, no training."
       },
       "strength": {
-        "tooltip": "LoRA strength at generation time (0 = off)."
+        "tooltip": "LoRA strength at generation time (0 = off). The dislike LoRA has its own dislike_strength."
       },
       "train_steps": {
-        "tooltip": "Optimizer steps run before generation when new feedback exists."
+        "tooltip": "Optimizer steps per run when there is new feedback. sft: shared 50/50 with the dislike LoRA when both got new feedback (time per run unchanged); each sample is trained only up to a cap (pair about 10 steps, like/dislike about 25), then kept on record. kto: no cap; learned samples are replayed less."
       },
       "rank": {
         "tooltip": "Only used when the session is first created."
       },
       "loss_mode": {
-        "tooltip": "sft (recommended): likes and pairs are learned, dislikes are recorded only. kto (experimental): likes + dislikes with KTO, pairs with DPO - in closed-loop tests (2026-12-18) a low learning rate barely learned corrections and a high one broke the texture. sft+dislike (experimental): sft plus a gentle push away from dislikes (beta about 50) - damaged the texture and blocked corrections in the same tests."
+        "tooltip": "sft (recommended): likes and correction pairs train the main LoRA (pairs: the corrected image); dislikes and the originals of pairs train a separate dislike LoRA that is subtracted at generation (dislike_strength). Paint a mask over the part you mean; without a mask the whole image counts. kto (experimental): likes/dislikes with KTO and pairs with Diffusion-DPO in one LoRA; in tests it barely learned corrections at a low learning rate and broke the texture at 3e-4."
       },
       "beta": {
-        "tooltip": "KTO/DPO beta. r = beta * log(e_ref / e_lora), where e is the relative error (scale-independent). Units differ from the definition before 2026-12-10 (absolute error difference, 1000). The measured log ratio is about 0.005, so 5 is a weak signal - tune 50-100 while watching the report's saturated ratio (keep it below 30%)."
+        "name": "beta (kto only)",
+        "tooltip": "kto only: KTO/DPO beta, r = beta * log(e_ref / e_lora) on the relative error. The measured log ratio is about 0.005, so 5 is a weak signal - tune 50-100 while keeping the report's saturated ratio below 30%."
       },
       "replay": {
         "tooltip": "Older feedback items mixed into each training run."
@@ -47,7 +48,12 @@
         "tooltip": "Folder for LoRA and feedback data (absolute path). The actual location is <storage_dir>/<session>/. When empty, the default path (<ComfyUI user>/learn_from_use) is used."
       },
       "anchor_weight": {
-        "tooltip": "For samples with a mask (kto): loss weight that keeps the area outside the mask from drifting away from the prediction of the LoRA as it was at the start of this training run (relative to the previous LoRA, not the original model - what was already learned is not undone). Stops a local correction from degrading the whole image. 0 = off."
+        "name": "anchor_weight (kto only)",
+        "tooltip": "kto only: for samples with a mask, loss weight that keeps the area outside the mask close to the LoRA as it was at the start of this run, so a local correction does not degrade the whole image. 0 = off."
+      },
+      "dislike_strength": {
+        "name": "dislike_strength (sft only)",
+        "tooltip": "sft only: weight of the dislike LoRA subtracted at generation; 0 = off. 1.0 was clean in tests on a repeated flaw, 2.0 began to change the concept; the dislike LoRA grows as dislikes accumulate - lower it if images drift."
       }
     },
     "outputs": {

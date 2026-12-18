@@ -676,6 +676,7 @@
         "lfu",
         5,
         "",
+        1,
         1
       ],
       "widgets_values_named": {
@@ -693,7 +694,8 @@
         "lora_name": "lfu",
         "keep_snapshots": 5,
         "storage_dir": "",
-        "anchor_weight": 1
+        "anchor_weight": 1,
+        "dislike_strength": 1
       }
     }
   ],
