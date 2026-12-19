@@ -187,7 +187,7 @@ class LearnFromUse:
                           train_resolution=int(train_resolution or 0), anchor_weight=float(anchor_weight))
         if sft and dis_run:
             trainer.train(model, sess.dislike, train_steps=dis_steps, learning_rate=learning_rate, rank=rank,
-                          loss_mode="sft", beta=beta, replay=replay, force=dis_force,
+                          loss_mode="sft", beta=beta, replay=replay, force=dis_force or bool(force_train),
                           train_resolution=int(train_resolution or 0), anchor_weight=float(anchor_weight))
 
         out = trainer.build_inference_model(gen, sess, strength, float(dislike_strength) if sft else 0.0)
