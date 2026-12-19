@@ -54,6 +54,9 @@ EXPERIMENT_DEFAULTS = {
     "use_mask": True,          # False: loss over the whole image, masks ignored
     "diff_mask": 1.0,          # pairs: weight the mask by (|winner - loser| / its 95th percentile) ^ this (0 = off)
     "batch_size": 2,           # 0 = automatic
+    "grid_shift": True,        # sft: every run, drop 2 latent rows/cols and start at a random offset 0 or 1, so the
+                               # model's 16 px patch-grid texture reaches training at varying phase. Without it a
+                               # like-loop on its own images grew a 16 px mesh (2026-12-19: fold rms 8.5 -> 2.8)
     "new_per_run": 0,          # take only the oldest N new items per run (0 = all): feedback arriving one by one;
                                # only forced runs train then, so that test renders in between do not
 }
@@ -1218,6 +1221,19 @@ def train(model, session, *, train_steps, learning_rate, rank, loss_mode, beta, 
             if any(tuple(l.shape) != s for l, s in zip(lat_list, orig_shapes)):
                 logging.info("[LFU] train_resolution %d: latent %s cropped to %s", res_key,
                              orig_shapes[0], tuple(lat_list[0].shape))
+        if exp["grid_shift"] and loss_mode != "kto":
+            for k in range(len(lat_list)):
+                h, w = lat_list[k].shape[-2:]
+                if h < 4 or w < 4:
+                    continue
+                y0, x0 = random.randint(0, 1), random.randint(0, 1)
+                lat_list[k] = crop_hw(lat_list[k], y0, x0, h - 2, w - 2)
+                if k in lose_raw:
+                    lose_raw[k] = crop_hw(lose_raw[k], y0, x0, h - 2, w - 2)
+                if masks[k] is not None:
+                    sy, sx = masks[k].shape[-2] / h, masks[k].shape[-1] / w
+                    masks[k] = masks[k][int(round(y0 * sy)):int(round((y0 + h - 2) * sy)),
+                                        int(round(x0 * sx)):int(round((x0 + w - 2) * sx))]
         positive = [_materialize(it["cond"][0]) for it in items]                  # TODO(verify): only the first
         # conditioning entry of every sample is used (CLIPTextEncode-style single entry).
         labels = [1 if it["label"] == "like" else -1 for it in items]   # pairs: unused (kinds decides)
