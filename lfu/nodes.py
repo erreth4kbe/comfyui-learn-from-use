@@ -95,11 +95,13 @@ class LearnFromUse:
                                             "tooltip": "When on, trains on the existing feedback on every run even "
                                                        "without new feedback (for speed measurement or extra "
                                                        "training). Leave it off normally."}),
-                "train_resolution": ("INT", {"default": 512, "min": 0, "max": 2048, "step": 64,
-                                             "tooltip": "Training resolution by area (e.g. 512 = about 512x512 pixels "
-                                                        "of area). The whole latent is downscaled keeping its aspect "
-                                                        "ratio - faster, but fine detail is learned less well. "
-                                                        "0 = original resolution. Never scaled up beyond the original."}),
+                "train_resolution": ("INT", {"default": 1024, "min": 0, "max": 2048, "step": 64,
+                                             "tooltip": "Cap on the training area (e.g. 1024 = about 1024x1024 "
+                                                        "pixels). Latents at or below the cap are trained as they "
+                                                        "are; larger ones are cropped (never rescaled) to about this "
+                                                        "area with the same aspect ratio. The crop window moves "
+                                                        "between training runs; masked samples are cropped around "
+                                                        "their mask. Lower it if VRAM runs out. 0 = no cap."}),
                 "lora_name": ("STRING", {"default": S.DEFAULT_LORA_PREFIX,
                                          "tooltip": "LoRA file name prefix. Saved as "
                                                     "<storage_dir>/<session>/lora/<name>_0001.safetensors "
@@ -149,7 +151,7 @@ class LearnFromUse:
                f"{learning_rate}|{rank}|{loss_mode}|{beta}|{replay}|{anchor_weight}|{dislike_strength}"
 
     def run(self, model, session, enabled, strength, train_steps, learning_rate, rank, loss_mode, beta, replay,
-            storage_dir="", force_train=False, train_resolution=512, lora_name=S.DEFAULT_LORA_PREFIX,
+            storage_dir="", force_train=False, train_resolution=1024, lora_name=S.DEFAULT_LORA_PREFIX,
             keep_snapshots=S.KEEP_SNAPSHOTS, sampling_model=None, anchor_weight=1.0, dislike_strength=1.0):
         # model = training base (raw); sampling_model = what generation runs on (e.g. + turbo LoRA)
         gen = sampling_model if sampling_model is not None else model
@@ -159,7 +161,6 @@ class LearnFromUse:
         sess = S.get_session(session, storage_dir or "")
         sess.lora_prefix = S.sanitize_name(lora_name or S.DEFAULT_LORA_PREFIX)
         sess.keep_snapshots = max(0, int(keep_snapshots))
-        sess.train_resolution = int(train_resolution or 0)
         if not enabled:
             return (gen, {"session": sess.name, "lora_version": sess.lora_version}, trainer.build_base_model(gen))
 
@@ -211,10 +212,7 @@ class LearnFromUseFeedback:
                 "positive": ("CONDITIONING",),
                 # D4 inpaint correction: used when the panel's "Inpaint correction" button runs only this node
                 "model": ("MODEL", {"tooltip": "For inpaint correction: the model output of the Learn From Use node (the same model that feeds the KSampler). The learned LoRA is switched off for the correction unless correct_with_lora is on."}),
-                "vae": ("VAE", {"tooltip": "The VAE used for decoding. Needed for inpaint correction, and recommended "
-                                           "always: each image is then shrunk to the training resolution and "
-                                           "encoded again, which keeps the training target sharp (without it the "
-                                           "latent is averaged down, which blurs it)."}),
+                "vae": ("VAE", {"tooltip": "The VAE used for decoding. Only needed for inpaint correction."}),
                 "clip": ("CLIP", {"tooltip": "For the correction prompt: needed when you type a correction prompt "
                                              "in the panel (connect the CLIP loader used for your prompts). Not "
                                              "needed if you leave the prompt empty, since the original prompt is "
@@ -302,7 +300,6 @@ class LearnFromUseFeedback:
             ui_images.append({"filename": fname, "subfolder": subfolder, "type": "temp"})
 
             sid = S.Session.new_sample_id()
-            small, small_res = _small_latent(vae, images[i:i + 1], samples_t[i:i + 1], sess.train_resolution)
             pending.append(S.PendingSample(
                 sample_id=sid,
                 latent=samples_t[i:i + 1].detach().to("cpu").clone(),
@@ -312,8 +309,6 @@ class LearnFromUseFeedback:
                 image_hw=(int(arr.shape[0]), int(arr.shape[1])),
                 created=time.time(),
                 image_path=os.path.join(full_folder, fname),
-                latent_small=small,
-                small_res=small_res,
             ))
             ui_samples.append({"sample_id": sid, "session": sess.name})
 
@@ -361,10 +356,8 @@ class LearnFromUseFeedback:
         image_path = os.path.join(full_folder, fname)
         Image.fromarray(arr).save(image_path, compress_level=1)
 
-        small, small_res = _small_latent(vae, images[:1], new_latent, sess.train_resolution)
         cid = sess.add_refine_candidate(sample_id, new_latent, mask.to("cpu"), cond, seed, image_path,
-                                        src["lora_version"], latent_lose=latent.detach().to("cpu").clone(),
-                                        latent_small=small, small_res=small_res)
+                                        src["lora_version"], latent_lose=latent.detach().to("cpu").clone())
         origin = origin or _msg("origin_manual")[1]
         with_prompt = bool(text and clip is not None)
         settings = (f"{sampler_name} / {scheduler} / {int(steps)} steps / denoise {float(denoise):g} "
@@ -446,36 +439,6 @@ def _trace_sampler_settings(prompt, node_id, max_nodes=40, start=None):
             return found, _msg("origin_traced_partial", ct=ct, nid=nid, missing="/".join(missing))[1]
         return found, _msg("origin_traced", ct=ct, nid=nid)[1]
     return {}, _msg("origin_no_sampler")[1]
-
-
-def _small_latent(vae, image, latent, train_resolution):
-    """Training target at train_resolution: the decoded IMAGE [1,H,W,C] shrunk and VAE-encoded again (averaging the
-    latent instead blurs it). -> (latent [1, ...] CPU, train_resolution), or (None, 0) when not needed/possible."""
-    if vae is None or not train_resolution:
-        return None, 0
-    import comfy.utils
-    try:
-        h, w = latent.shape[-2:]
-        ratio = image.shape[1] / h
-        hw = trainer.small_latent_hw(h, w, int(train_resolution), ratio)
-        if hw is None:
-            return None, 0
-        px = image[..., :3].movedim(-1, 1)
-        px = comfy.utils.common_upscale(px, int(round(hw[1] * ratio)), int(round(hw[0] * ratio)), "area",
-                                        "disabled").movedim(1, -1)
-        out = vae.encode(px).detach().to("cpu")
-        if out.ndim == latent.ndim - 1:      # video-style latent [B,C,T,H,W] stored, image VAE gave [B,C,H,W]
-            out = out.unsqueeze(2)
-        elif out.ndim == latent.ndim + 1 and out.shape[2] == 1:
-            out = out.squeeze(2)
-        if tuple(out.shape[:-2]) != tuple(latent.shape[:-2]) or tuple(out.shape[-2:]) != tuple(hw):
-            logging.warning("[LFU] shrunk latent has shape %s (expected %s + %s) - using the averaged fallback",
-                            tuple(out.shape), tuple(latent.shape[:-2]), hw)
-            return None, 0
-        return out.to(latent.dtype), int(train_resolution)
-    except Exception:
-        logging.exception("[LFU] could not shrink the sample with the VAE - using the averaged fallback")
-        return None, 0
 
 
 def _grow_mask(mask, grow):

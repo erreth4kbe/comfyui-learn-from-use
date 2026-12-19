@@ -178,8 +178,6 @@ class PendingSample:
     image_hw: tuple           # (H, W) of the preview image
     created: float
     image_path: str = ""      # temp preview PNG; copied to samples/<id>.png when rated
-    latent_small: object = None   # [1, ...] the image shrunk to train_resolution and VAE-encoded again (None = no VAE)
-    small_res: int = 0            # train_resolution latent_small was made for
 
 
 class Session:
@@ -195,7 +193,6 @@ class Session:
         self.rank = None
         self.lora_prefix = DEFAULT_LORA_PREFIX   # set by the main node (lora_name)
         self.keep_snapshots = KEEP_SNAPSHOTS     # set by the main node (keep_snapshots)
-        self.train_resolution = 512             # set by the main node; the feedback node shrinks samples to it
 
         # restored-from-disk LoRA tensors (name -> tensor); used once to build adapters
         self.lora_sd = None
@@ -327,8 +324,6 @@ class Session:
                 "reason": reason,
                 "lora_version": p.lora_version,
                 "ts": time.time(),
-                "latent_small": p.latent_small,
-                "small_res": p.small_res,
             }
             os.makedirs(self.samples_dir, exist_ok=True)
             path = self._sample_path(sample_id)
@@ -414,8 +409,7 @@ class Session:
         with self.lock:
             p = self.pending.get(sample_id)
             if p is not None:
-                return {"latent": p.latent, "cond": p.cond, "lora_version": p.lora_version,
-                        "latent_small": p.latent_small, "small_res": p.small_res}
+                return {"latent": p.latent, "cond": p.cond, "lora_version": p.lora_version}
             meta = self.index.get(sample_id)
             if meta is None or meta.get("kind") == "pair":
                 raise KeyError(sample_id)
@@ -425,8 +419,7 @@ class Session:
             raise KeyError(sample_id)
         if item.get("kind") == "pair":
             raise KeyError(sample_id)
-        return {"latent": item["latent"], "cond": item["cond"], "lora_version": int(item.get("lora_version", 0)),
-                "latent_small": item.get("latent_small"), "small_res": int(item.get("small_res", 0))}
+        return {"latent": item["latent"], "cond": item["cond"], "lora_version": int(item.get("lora_version", 0))}
 
     def set_refine_request(self, sample_id, mask, seed, prompt="", trace_from=None):
         """`prompt` = optional inpaint-only text (sampling only; the pair still trains on the original cond).
@@ -444,7 +437,7 @@ class Session:
             return req
 
     def add_refine_candidate(self, sample_id, latent, mask, cond, seed, image_path, lora_version,
-                             latent_lose=None, latent_small=None, small_res=0):
+                             latent_lose=None):
         """Keep an inpainted candidate in memory (FIFO, MAX_REFINE_CANDIDATES). `mask` = grown pixel mask [H,W]
         actually used; `latent_lose` = the original latent (fallback: looked up again on confirm)."""
         cid = uuid.uuid4().hex[:16]
@@ -452,7 +445,6 @@ class Session:
             self.refine_candidates[cid] = {
                 "sample_id": sample_id, "latent": latent, "latent_lose": latent_lose, "mask": mask,
                 "cond": cond, "seed": int(seed), "image_path": image_path, "lora_version": int(lora_version),
-                "latent_small": latent_small, "small_res": int(small_res),
             }
             while len(self.refine_candidates) > MAX_REFINE_CANDIDATES:
                 self.refine_candidates.pop(next(iter(self.refine_candidates)))
@@ -468,9 +460,6 @@ class Session:
             src = self.get_sample_source(c["sample_id"])
             if lose is None:
                 lose = src["latent"]
-            # both halves of the pair need a shrunk latent of the same resolution, or neither is used
-            small_ok = c.get("latent_small") is not None and src.get("latent_small") is not None \
-                and c.get("small_res") == src.get("small_res")
             pair_id = self.new_sample_id()
             ts = time.time()
             item = {
@@ -484,9 +473,6 @@ class Session:
                 "seed": c["seed"],
                 "lora_version": c["lora_version"],
                 "ts": ts,
-                "latent_small": c["latent_small"] if small_ok else None,
-                "latent_lose_small": src["latent_small"] if small_ok else None,
-                "small_res": c["small_res"] if small_ok else 0,
             }
             os.makedirs(self.samples_dir, exist_ok=True)
             path = self._sample_path(pair_id)
@@ -748,7 +734,6 @@ class DislikeLoraView(Session):
     feedback_version = property(lambda self: self.parent.feedback_version)
     lora_prefix = property(lambda self: self.parent.lora_prefix)
     keep_snapshots = property(lambda self: self.parent.keep_snapshots)
-    train_resolution = property(lambda self: self.parent.train_resolution)
 
     @property
     def lora_dir(self):

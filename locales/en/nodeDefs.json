@@ -36,7 +36,7 @@
         "tooltip": "When on, trains on the existing feedback on every run even without new feedback (for speed measurement or extra training). Leave it off normally."
       },
       "train_resolution": {
-        "tooltip": "Training resolution by area (e.g. 512 = about 512x512 pixels of area). The whole latent is downscaled keeping its aspect ratio - faster, but fine detail is learned less well. 0 = original resolution. Never scaled up beyond the original."
+        "tooltip": "Cap on the training area (e.g. 1024 = about 1024x1024 pixels). Latents at or below the cap are trained as they are; larger ones are cropped (never rescaled) to about this area with the same aspect ratio. The crop window moves between training runs; masked samples are cropped around their mask. Lower it if VRAM runs out. 0 = no cap."
       },
       "lora_name": {
         "tooltip": "LoRA file name prefix. Saved as <storage_dir>/<session>/lora/<name>_0001.safetensors (the number is the LoRA version). Characters other than letters, digits and _-. are replaced with _."

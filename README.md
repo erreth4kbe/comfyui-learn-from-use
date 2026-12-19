@@ -19,7 +19,7 @@ It is not a training tool. It is a way to nudge a model toward your taste by usi
 - **Inpaint correction to correction pair.** Paint a mask, generate a corrected candidate, confirm it: the corrected image is learned in the masked region, most strongly where it really differs from the original.
 - **Dislikes (and originals of correction pairs) train a separate dislike LoRA.** In the default `sft` mode a dislike is stored with its mask and trained with the plain `sft` loss into its own LoRA (`lora_dislike/`; it also learns the original of every correction pair, with the pair's mask, while the corrected image goes to the main LoRA), which is subtracted at generation (`dislike_strength`, default 1.0). Training dislikes into the main LoRA either damaged the image or got in the way of the likes (a dislike does not say what to draw instead); subtracting a separate LoRA did neither. Test basis (2026-12-18): on a black-door test the subtraction removed most black doors with clean texture and kept a like LoRA's effect; strength 2 began to change the concept. Not tested with many different flaws mixed - the dislike LoRA grows as dislikes accumulate, so lower `dislike_strength` if images drift. The steps of a run are shared between the two LoRAs when both have new feedback. To fix a flaw with a target, make a correction pair.
 - **Per-sample training limit (`sft`).** Each sample is drawn into training only up to a fixed number of times over all runs (a correction pair about 10 steps, a like about 25), then kept on record only. `kto` has no such limit; it replays samples it has already learned less often.
-- **Sharp training targets.** With a VAE connected to the feedback node, each image is shrunk to the training resolution and encoded again (shrinking the latent itself blurs the target and the LoRA learns the blur).
+- **Untouched training targets.** The sampler's own latent is stored and trained as is: it is never decoded, rescaled or re-encoded (a VAE round trip degrades fine grain, and because the LoRA's own outputs are fed back as targets the error would compound). A latent above the `train_resolution` cap is cropped, not shrunk.
 - **Replay with priority.** Each run mixes in older samples; little-trained ones are picked more often.
 - **Training objectives.** `sft` (default) learns the liked or corrected image. `kto` (experimental) trains likes and dislikes with KTO and pairs as region Diffusion-DPO. In closed-loop tests (2026-12-18) `kto` did not beat `sft`: it either barely learned corrections (low learning rate) or broke the texture (3e-4).
 - **Corrections drawn without the LoRA.** The feedback node switches the learned LoRA off while it inpaints a correction (`correct_with_lora`, off by default). A correction drawn with the LoRA becomes a training target that carries the LoRA's own look, and in closed-loop tests this fed back into wrinkled, embossed textures within 25-35 cycles; drawn without it the texture stayed close to the original while the corrections were still learned.
@@ -74,7 +74,7 @@ Outputs: `model` (generation model + learned LoRA), `session` (handle for the fe
 | `replay` | 4 | Older samples mixed into each run. |
 | `sampling_model` (optional) | | Generation model, e.g. raw model + turbo LoRA. If empty, the LoRA is attached to `model`. |
 | `force_train` (optional) | off | Train on every queue even without new feedback (for timing or extra passes). Leave off normally. |
-| `train_resolution` (optional) | 512 | Training resolution by area, aspect ratio kept. 0 = original size. Connect a VAE to the feedback node so that samples are shrunk as images (sharp) instead of as latents (blurry). |
+| `train_resolution` (optional) | 1024 | Cap on the training area (about this many pixels per side, by area). Latents at or below it are trained as they are; larger ones are cropped (never rescaled) to about that area with the same aspect ratio. The crop window moves between runs and masked samples are cropped around their mask. Lower it if VRAM runs out. 0 = no cap. |
 | `lora_name` (optional) | `lfu` | Prefix of snapshot files. |
 | `keep_snapshots` (optional) | 5 | Rolling number of LoRA files kept. 0 keeps all. |
 | `storage_dir` (optional) | `<ComfyUI user>/learn_from_use` | Where session folders are stored. |
@@ -102,7 +102,7 @@ An output node. It shows the generated images, registers each one as a pending s
 | `latent` | The KSampler output latent of the same batch. |
 | `positive` | The same positive CONDITIONING that goes into the KSampler. |
 | `model` (optional) | Needed for inpaint corrections: the `model` output of `Learn From Use`. The learned LoRA is switched off for the correction unless `correct_with_lora` is on. |
-| `vae` (optional) | Needed for inpaint corrections, and recommended always: samples are then shrunk to `train_resolution` as images, which keeps the training target sharp. |
+| `vae` (optional) | Needed for inpaint corrections only. |
 | `clip` (optional) | Needed only if you type a separate correction prompt in the panel. |
 | `refine_settings` (optional) | `follow sampler`: use the steps, sampler and scheduler of the sampler that made the latent. `manual`: use the `refine_*` values below. |
 | `refine_steps`, `refine_sampler`, `refine_scheduler` (optional) | Inpaint settings used by `manual` (and as fallback when the sampler settings cannot be found). |
@@ -178,7 +178,7 @@ How to read the key ones:
 - **`beta`** (`kto` only). The reward is `r = beta * log(e_ref / e_lora)`, where `e` is the masked reconstruction error. Observed log ratios per run are small (about 0.005), so `beta` 5 gives almost no signal. Try 50 to 100 and watch the saturated fraction. Very large values (over 300 triggers a warning) saturate the sigmoids.
 - **Learning rate.** For broad, slowly learned things such as anatomy, use a low rate and many runs rather than a high rate.
 - **`replay`.** More replay protects older feedback from being forgotten at the cost of step time.
-- **`train_resolution`.** 512 is fast but weak on fine detail. 0 trains at the original size at higher cost.
+- **`train_resolution`.** A cap, not a resize: 1024 trains images up to about 1024x1024 whole and crops larger ones. Lower it (e.g. 768) if VRAM runs out; 0 trains the whole latent at any size at higher cost.
 - **`rank`.** Fixed when the session is created. Start a new session to change it.
 - **`anchor_weight`** (`kto` only). Raise it if local fixes spread to the rest of the image. Set 0 to disable.
 - **`refine_denoise`.** 0.6 to 0.8 for corrections (see above).
@@ -193,7 +193,7 @@ lora/<lora_name>_0001.safetensors   rolling LoRA snapshots (standard ComfyUI LoR
 lora_dislike/, state_dislike.pt     the same for the dislike LoRA (sft)
 export/                             merged LoRA files written by the Export LoRA button
 state.pt                            optimizer state, version counters, reference cache, KTO reference point
-samples/<id>.pt                     rated samples: latent (+ shrunk latent), conditioning, mask, label
+samples/<id>.pt                     rated samples: latent, conditioning, mask, label
 index.json                          per-sample metadata (label, trained flag, draw count, margin) and the feedback version
 feedback.jsonl                      append-only event log (rotated to feedback.1.jsonl after 5 MB)
 ```

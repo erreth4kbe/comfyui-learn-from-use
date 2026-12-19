@@ -13,6 +13,7 @@ import os
 import random
 import re
 import time
+import zlib
 
 import torch
 import torch.utils.checkpoint
@@ -963,18 +964,39 @@ def small_latent_hw(h, w, target_px, ratio, multiple=2):
     return None if (nh, nw) == (h, w) else (nh, nw)
 
 
-def _resize_latent(lat, target_px, ratio, multiple=2):
-    """Downscale a latent [..., H, W] so its pixel area is about target_px^2 (aspect kept, never upscales).
-    multiple: latent side multiple (Krea2 patch size 2). Area averaging in latent space blurs the training target
-    (measured 2026-12): only the fallback for samples stored without a VAE-encoded small latent (see _small)."""
-    hw = small_latent_hw(*lat.shape[-2:], target_px, ratio, multiple)
-    if hw is None:
-        return lat
-    h, w = lat.shape[-2:]
-    nh, nw = hw
-    shp = lat.shape
-    out = torch.nn.functional.interpolate(lat.reshape(-1, 1, h, w), size=(nh, nw), mode="area")
-    return out.reshape(*shp[:-2], nh, nw)
+CROP_JITTER = 0.1   # unmasked samples: the crop window is centered, then shifted by up to +/- this fraction of the side
+
+
+def crop_origin(h, w, nh, nw, mask=None, u=0.5, v=0.5):
+    """Top-left (y0, x0) of an (nh, nw) window inside a latent of (h, w). Pure index math, no rescaling.
+    mask: optional [Hm, Wm] tensor covering the whole image (any resolution). With a mask the window contains the
+    mask's bounding box if it fits (else it is centered on the box); u, v in [0, 1) pick the position among the
+    origins that still satisfy that (0.5 = middle). Without a mask the window is centered and shifted by
+    (u - 0.5) * 2 * CROP_JITTER * side (0.5 = exact center), clamped to the latent."""
+    box = None
+    if mask is not None and mask.numel():
+        ys = torch.nonzero((mask > 0.5).any(dim=1)).flatten()
+        xs = torch.nonzero((mask > 0.5).any(dim=0)).flatten()
+        if ys.numel() and xs.numel():
+            sy, sx = mask.shape[-2] / h, mask.shape[-1] / w
+            box = (int(ys[0].item() / sy), min(h, int(math.ceil((ys[-1].item() + 1) / sy))),
+                   int(xs[0].item() / sx), min(w, int(math.ceil((xs[-1].item() + 1) / sx))))
+
+    def axis(lo_b, hi_b, n, size, f):
+        if box is None:
+            return min(max(0, int(round((size - n) / 2 + (f - 0.5) * 2 * CROP_JITTER * size))), size - n)
+        elif hi_b - lo_b <= n:
+            lo, hi = max(0, hi_b - n), min(lo_b, size - n)
+        else:
+            lo = hi = min(max(0, int(round((lo_b + hi_b) / 2 - n / 2))), size - n)
+        return min(hi, lo + int(f * (hi - lo + 1)))
+    b = box or (0, h, 0, w)
+    return axis(b[0], b[1], nh, h, u), axis(b[2], b[3], nw, w, v)
+
+
+def crop_hw(t, y0, x0, nh, nw):
+    """t[..., y0:y0+nh, x0:x0+nw] (latents [1,C,H,W] or [1,C,T,H,W]: only the last two dims)."""
+    return t[..., y0:y0 + nh, x0:x0 + nw]
 
 
 REPLAY_SOLVED_MARGIN = 1.0   # smoothed margin above which a sample counts as already learned (beta 50: ~2% error change)
@@ -1144,6 +1166,8 @@ def train(model, session, *, train_steps, learning_rate, rank, loss_mode, beta, 
     w_dislike = max(0.2, min(1.0, n_like / n_dislike)) if n_dislike else 1.0
 
     t0 = time.time()
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()   # report: peak VRAM of this run (incl. the resident model)
     exp = load_experiment(session)
     with torch.inference_mode(False), torch.enable_grad():
         ensure_adapters(session, model, rank)
@@ -1158,29 +1182,45 @@ def train(model, session, *, train_steps, learning_rate, rank, loss_mode, beta, 
         # loser latents of pair items (dataset index -> [1, ...] float32), resized like the winners below
         lose_raw = {k: it["latent_lose"].detach().clone().float() for k, it in enumerate(items)
                     if kinds[k] == "pair"}
+        masks = [None if it.get("mask") is None else it["mask"].float() for it in items]
+        if not exp["use_mask"]:
+            masks = [None] * len(masks)
+        # train_resolution is a CAP: a latent above it is cropped (never rescaled: a VAE round trip or latent
+        # averaging degrades the target, and the LoRA's own outputs are fed back). Same window for winner, loser
+        # and mask; chosen once per run, so it moves between runs.
         res_key = int(train_resolution or 0)
         if res_key > 0:
             ratio = getattr(getattr(model.model, "latent_format", None), "spacial_downscale_ratio", 8)
             orig_shapes = [tuple(l.shape) for l in lat_list]
-
-            def _small(k, key, lat):
-                """The VAE-encoded small latent stored at registration, else the averaged fallback."""
-                small = items[k].get(key)
-                if small is not None and int(items[k].get("small_res", 0)) == res_key and \
-                        tuple(small.shape[:-2]) == tuple(lat.shape[:-2]):
-                    return small.detach().clone().float()
-                return _resize_latent(lat, res_key, ratio)
-            lat_list = [_small(k, "latent_small", l) for k, l in enumerate(lat_list)]
-            lose_raw = {k: _small(k, "latent_lose_small", l) for k, l in lose_raw.items()}
+            for k in range(len(lat_list)):
+                h, w = lat_list[k].shape[-2:]
+                hw = small_latent_hw(h, w, res_key, ratio)
+                if hw is None:
+                    continue
+                nh, nw = hw
+                if loss_mode == "kto":
+                    # kto caches reference errors per sample id (+ sigma, noise seed): the window must not move
+                    # between runs, so its position is derived from the id instead of random.
+                    hsh = zlib.crc32(str(ids[k]).encode())
+                    u, v = (hsh & 0xFFFF) / 65536.0, ((hsh >> 16) & 0xFFFF) / 65536.0
+                    if masks[k] is None:
+                        u = v = 0.5   # unmasked: exact center, no jitter
+                else:
+                    u, v = random.random(), random.random()
+                y0, x0 = crop_origin(h, w, nh, nw, masks[k], u, v)
+                lat_list[k] = crop_hw(lat_list[k], y0, x0, nh, nw)
+                if k in lose_raw:
+                    lose_raw[k] = crop_hw(lose_raw[k], y0, x0, nh, nw)
+                if masks[k] is not None:
+                    sy, sx = masks[k].shape[-2] / h, masks[k].shape[-1] / w
+                    masks[k] = masks[k][int(round(y0 * sy)):int(round((y0 + nh) * sy)),
+                                        int(round(x0 * sx)):int(round((x0 + nw) * sx))]
             if any(tuple(l.shape) != s for l, s in zip(lat_list, orig_shapes)):
-                logging.info("[LFU] train_resolution %d: latent %s -> %s", res_key,
+                logging.info("[LFU] train_resolution %d: latent %s cropped to %s", res_key,
                              orig_shapes[0], tuple(lat_list[0].shape))
         positive = [_materialize(it["cond"][0]) for it in items]                  # TODO(verify): only the first
         # conditioning entry of every sample is used (CLIPTextEncode-style single entry).
         labels = [1 if it["label"] == "like" else -1 for it in items]   # pairs: unused (kinds decides)
-        masks = [None if it.get("mask") is None else it["mask"].float() for it in items]
-        if not exp["use_mask"]:
-            masks = [None] * len(masks)
         if exp["diff_mask"] > 0:
             for k, lose in lose_raw.items():
                 if masks[k] is not None:
@@ -1345,6 +1385,7 @@ def train(model, session, *, train_steps, learning_rate, rank, loss_mode, beta, 
         "ref_s": round(tm["ref"] / n, 3), "fwd_s": round(tm["fwd"] / n, 3), "bwd_s": round(tm["bwd"] / n, 3),
         "full_step_s_excl_first": round(full, 3),
         "dynamic_patcher": bool(mp.is_dynamic()), "train_resolution": res_key,
+        "peak_vram_gb": round(torch.cuda.max_memory_allocated() / 2 ** 30, 2) if torch.cuda.is_available() else None,
     }
     timing_line = (f"per step: ref {timing['ref_s']}s, fwd {timing['fwd_s']}s, bwd {timing['bwd_s']}s, "
                    f"full {timing['full_step_s_excl_first']}s (excl. 1st) | batch {batch_size}, "
