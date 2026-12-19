@@ -43,7 +43,11 @@ EXPERIMENT_DEFAULTS = {
     "fp32": True,              # keep LoRA weights + optimizer state in fp32 (bf16 rounds small updates away)
     "standard_init": True,     # down random / up zero, instead of ComfyUI's up random / down zero
     "layer_filter": r"blocks\.\d+\.(attn|mlp|ff)",   # regex on the module key; only matching modules get a LoRA
-    "sigma": "decay",          # "percent" = uniform over the model's schedule, "logit_normal" = sigmoid(N(0, 1)),
+    "sigma": "logit_normal_shift",  # how training noise levels are drawn:
+                               # "logit_normal_shift" = sigmoid(N(0, 1)) through the model's own shifted schedule
+                               # (SD3/Flux; Krea2 in ComfyUI: shift 1.15 = x3.16). Default since 2026-12-19: in a
+                               # like-only loop on its own images it kept texture and did not lift the blacks.
+                               # "percent" = uniform over the model's schedule, "logit_normal" = sigmoid(N(0, 1)),
                                # "uniform" = evenly over [sigma_min, sigma_max], "decay" = see _decay_weight
     "decay_start": 0.5,        # "decay": generation progress (0 = pure noise, 1 = finished) where training fades out
     "decay_end": 0.85,         # ... and where it has reached zero: beyond it only texture is left to learn
@@ -500,6 +504,10 @@ class LFUTrainSampler(TrainSampler):
         while True:
             if self.exp["sigma"] == "logit_normal":
                 sigma = min(1.0 / (1.0 + math.exp(-random.gauss(0.0, 1.0))), 1.0)
+            elif self.exp["sigma"] == "logit_normal_shift":
+                # SD3/Flux style: t ~ logit-normal, then through the model's own (shifted) schedule
+                u = min(max(1.0 / (1.0 + math.exp(-random.gauss(0.0, 1.0))), 1e-3), 1.0 - 1e-3)
+                sigma = float(model_wrap.inner_model.model_sampling.percent_to_sigma(1.0 - u))
             elif self.exp["sigma"] == "uniform":
                 sigma = random.uniform(lo, float(self.exp["sigma_max"]))
             elif self.exp["sigma"] == "decay":
@@ -1052,6 +1060,18 @@ def _lora_stats(session, backup):
             "param_norm": math.sqrt(raw2), "param_step": math.sqrt(rawstep2)}
 
 
+def _model_sigmas(mp):
+    """The model's own noise schedule (incl. any shift) at progress 0, 1/8, ..., 1, plus its shift if it has one:
+    to compare the training sigma draws (taken in raw sigma) with where generation actually spends its steps."""
+    try:
+        ms = mp.get_model_object("model_sampling")
+        return {"shift": getattr(ms, "shift", None), "multiplier": getattr(ms, "multiplier", None),
+                "type": type(ms).__name__,
+                "sigmas": [round(float(ms.percent_to_sigma(p / 8)), 4) for p in range(9)]}
+    except Exception as e:   # diagnostics only
+        return {"error": repr(e)}
+
+
 def _decay_weight(t, start, end, high):
     """How often a noise level is trained, 0..1, by generation progress t = 1 - sigma: rises gently from `high` at
     pure noise to 1 at t = 0.2, stays flat until `start`, then falls along a half cosine to 0 at `end`."""
@@ -1455,6 +1475,7 @@ def train(model, session, *, train_steps, learning_rate, rank, loss_mode, beta, 
          "anchor_weight": anchor_weight, "rank": int(rank), "train_resolution": res_key,
          "loss_first": losses[0], "loss_last": losses[-1], **lora_stats,
          "experiment": exp,
+         "model_sigmas": _model_sigmas(mp),
          "draws": [[i, round(sg, 4)] for i, sg in sampler.draw_log] if exp != EXPERIMENT_DEFAULTS else None,
          "adapters": sorted({re.sub(r"\.\d+\.", ".N.", k) for k in session.adapters
                               if k not in getattr(session, "frozen_adapters", ())}) if exp != EXPERIMENT_DEFAULTS
