@@ -66,7 +66,7 @@ class LearnFromUse:
                 "train_steps": ("INT", {"default": 10, "min": 1, "max": 500,
                                         "tooltip": "Optimizer steps per run when there is new feedback. sft: shared 50/50 "
                                                           "with the dislike LoRA when both got new feedback (time per run "
-                                                          "unchanged); each sample is trained only up to a cap (pair about 10 "
+                                                          "unchanged); each sample is trained only up to a cap (pair about 20 "
                                                           "steps, like/dislike about 25), then kept on record. kto: no cap; "
                                                           "learned samples are replayed less."}),
                 "learning_rate": ("FLOAT", {"default": 3e-4, "min": 1e-7, "max": 1e-2, "step": 1e-6}),

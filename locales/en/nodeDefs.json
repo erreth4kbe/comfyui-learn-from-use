@@ -14,7 +14,7 @@
         "tooltip": "LoRA strength at generation time (0 = off). The dislike LoRA has its own dislike_strength."
       },
       "train_steps": {
-        "tooltip": "Optimizer steps per run when there is new feedback. sft: shared 50/50 with the dislike LoRA when both got new feedback (time per run unchanged); each sample is trained only up to a cap (pair about 10 steps, like/dislike about 25), then kept on record. kto: no cap; learned samples are replayed less."
+        "tooltip": "Optimizer steps per run when there is new feedback. sft: shared 50/50 with the dislike LoRA when both got new feedback (time per run unchanged); each sample is trained only up to a cap (pair about 20 steps, like/dislike about 25), then kept on record. kto: no cap; learned samples are replayed less."
       },
       "rank": {
         "tooltip": "Only used when the session is first created."

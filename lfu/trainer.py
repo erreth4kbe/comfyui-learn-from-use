@@ -1017,10 +1017,11 @@ REPLAY_FRESH_HALF = 2.0     # that extra weight halves every this many runs that
 MARGIN_TAIL = 3              # a run's margin = mean of its last N rewards (one reward = one random sigma -> noisy)
 MARGIN_EMA = 0.5             # stored margin = this * previous + (1 - this) * the run's margin, starting from 0
 # A sample is drawn into training batches at most this often over all runs, then only kept on record: the node
-# stops by itself, and one sample cannot pull the LoRA too far (2026-12 tests at batch 2: a pair is learned after
-# about 10 steps = 20 draws; a masked like needs about 25 steps = 50 draws, more of them left speckles).
+# stops by itself, and one sample cannot pull the LoRA too far (2026-12 tests at batch 2: a masked like needs about
+# 25 steps = 50 draws, more of them left speckles; a pair at 1024 needs about 40 draws, 2026-12-20: 9 latte pairs
+# 0/8 at 20, 8/8 at 40 and 60, while longer training also changed unrelated details a little).
 # sft only: kto learns much more slowly and already weakens by itself (saturating loss, solved samples replayed less).
-DRAW_CAP = {"pair": 20, "like": 50, "dislike": 50}
+DRAW_CAP = {"pair": 40, "like": 50, "dislike": 50}
 
 
 def _lora_stats(session, backup):
