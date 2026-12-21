@@ -54,6 +54,10 @@
       "dislike_strength": {
         "name": "dislike_strength (sft only)",
         "tooltip": "sft only: weight of the dislike LoRA subtracted at generation; 0 = off. 1.0 was clean in tests on a repeated flaw, 2.0 began to change the concept; the dislike LoRA grows as dislikes accumulate - lower it if images drift."
+      },
+      "timestep_sampling": {
+        "name": "timestep_sampling",
+        "tooltip": "How training noise levels are drawn. shift (recommended): logit-normal through the model's own shifted schedule (as SD3/Flux train), so low noise is trained about as rarely as generation visits it; kept texture and blacks in like-only loops. decay: the earlier hand-made curve that fades training out toward the end of generation (progress 0.5 -> 0.85); also kept texture but lifted the blacks into a hazy look."
       }
     },
     "outputs": {

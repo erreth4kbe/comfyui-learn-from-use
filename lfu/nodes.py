@@ -125,6 +125,14 @@ class LearnFromUse:
                                                           "1.0 was clean in tests on a repeated flaw, 2.0 began to change the "
                                                           "concept; the dislike LoRA grows as dislikes accumulate - lower it if "
                                                           "images drift."}),
+                "timestep_sampling": (["shift", "decay"], {"default": "shift",
+                                      "tooltip": "How training noise levels are drawn. shift (recommended): "
+                                                 "logit-normal through the model's own shifted schedule (as SD3/Flux "
+                                                 "train), so low noise is trained about as rarely as generation "
+                                                 "visits it; kept texture and blacks in like-only loops. decay: the "
+                                                 "earlier hand-made curve that fades training out toward the end of "
+                                                 "generation (progress 0.5 -> 0.85); also kept texture but lifted the "
+                                                 "blacks into a hazy look."}),
             },
         }
 
@@ -152,7 +160,8 @@ class LearnFromUse:
 
     def run(self, model, session, enabled, strength, train_steps, learning_rate, rank, loss_mode, beta, replay,
             storage_dir="", force_train=False, train_resolution=1024, lora_name=S.DEFAULT_LORA_PREFIX,
-            keep_snapshots=S.KEEP_SNAPSHOTS, sampling_model=None, anchor_weight=1.0, dislike_strength=1.0):
+            keep_snapshots=S.KEEP_SNAPSHOTS, sampling_model=None, anchor_weight=1.0, dislike_strength=1.0,
+            timestep_sampling="shift"):
         # model = training base (raw); sampling_model = what generation runs on (e.g. + turbo LoRA)
         gen = sampling_model if sampling_model is not None else model
         if sampling_model is not None and getattr(sampling_model, "model", None) is not getattr(model, "model", None):
@@ -184,11 +193,13 @@ class LearnFromUse:
         if sess.untrained_ids() or main_force:
             trainer.train(model, sess, train_steps=main_steps, learning_rate=learning_rate, rank=rank,
                           loss_mode=loss_mode, beta=beta, replay=replay, force=main_force,
-                          train_resolution=int(train_resolution or 0), anchor_weight=float(anchor_weight))
+                          train_resolution=int(train_resolution or 0), anchor_weight=float(anchor_weight),
+                          timestep_sampling=timestep_sampling)
         if sft and dis_run:
             trainer.train(model, sess.dislike, train_steps=dis_steps, learning_rate=learning_rate, rank=rank,
                           loss_mode="sft", beta=beta, replay=replay, force=dis_force or bool(force_train),
-                          train_resolution=int(train_resolution or 0), anchor_weight=float(anchor_weight))
+                          train_resolution=int(train_resolution or 0), anchor_weight=float(anchor_weight),
+                          timestep_sampling=timestep_sampling)
 
         out = trainer.build_inference_model(gen, sess, strength, float(dislike_strength) if sft else 0.0)
         return (out, {"session": sess.name, "lora_version": sess.lora_version}, trainer.build_base_model(gen))

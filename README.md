@@ -80,6 +80,7 @@ Outputs: `model` (generation model + learned LoRA), `session` (handle for the fe
 | `storage_dir` (optional) | `<ComfyUI user>/learn_from_use` | Where session folders are stored. |
 | `anchor_weight` (optional) | 1.0 | `kto` only: keeps the area outside a mask close to the start of the run. 0 turns it off. |
 | `dislike_strength` (optional) | 1.0 | `sft` only: weight with which the dislike LoRA is subtracted at generation. 0 turns it off. |
+| `timestep_sampling` (optional) | shift | How training noise levels are drawn. `shift`: logit-normal through the model's own shifted schedule (as SD3/Flux train). `decay`: the earlier hand-made curve that fades training out toward the end of generation; it also kept texture in like-only loops but lifted the blacks into a hazy look. |
 
 **Export LoRA.** The button at the bottom of the node (it is not saved in the workflow) writes ONE standard LoRA file from the latest snapshots on disk, using the node's current `strength`, `dislike_strength` and `loss_mode`:
 

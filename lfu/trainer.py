@@ -74,8 +74,13 @@ REMOVED_EXPERIMENT_KEYS = {"last_block_sigma", "grad_balance", "area_shift", "un
                            "dislike_weight", "dislike_stop"}
 
 
-def load_experiment(session):
+# node input timestep_sampling -> experiment "sigma" (experiment.json still wins when it names "sigma")
+TIMESTEP_SAMPLING = {"shift": "logit_normal_shift", "decay": "decay"}
+
+
+def load_experiment(session, overrides=None):
     cfg = dict(EXPERIMENT_DEFAULTS)
+    cfg.update(overrides or {})
     path = os.path.join(session.dir, "experiment.json")
     if os.path.isfile(path):
         with open(path, "r", encoding="utf-8") as f:
@@ -1126,7 +1131,7 @@ def _pick_replay(old, n, margins, counts):
 
 
 def train(model, session, *, train_steps, learning_rate, rank, loss_mode, beta, replay, force=False,
-          train_resolution=0, anchor_weight=1.0):
+          train_resolution=0, anchor_weight=1.0, timestep_sampling="shift"):
     """Run exactly `train_steps` optimizer steps on not-yet-trained feedback (+ replay).
     force=True: train even without new feedback, on already-trained feedback only (benchmark / extra pass).
     Returns a stats dict, or None if there was nothing to train."""
@@ -1192,7 +1197,7 @@ def train(model, session, *, train_steps, learning_rate, rank, loss_mode, beta, 
     t0 = time.time()
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()   # report: peak VRAM of this run (incl. the resident model)
-    exp = load_experiment(session)
+    exp = load_experiment(session, {"sigma": TIMESTEP_SAMPLING.get(timestep_sampling, "logit_normal_shift")})
     with torch.inference_mode(False), torch.enable_grad():
         ensure_adapters(session, model, rank)
         if not session.adapters:
