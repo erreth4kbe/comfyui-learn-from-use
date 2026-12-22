@@ -1139,7 +1139,7 @@ def train(model, session, *, train_steps, learning_rate, rank, loss_mode, beta, 
         logging.warning("[LFU] loss_mode sft+dislike was removed (dislikes train a separate dislike LoRA in sft); "
                         "using sft")
         loss_mode = "sft"
-    new_ids = session.untrained_ids()
+    new_ids = session.begin_training()    # the caller calls end_training()
     new_per_run = int(load_experiment(session)["new_per_run"])
     if new_per_run > 0:
         if not force:

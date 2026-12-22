@@ -63,7 +63,7 @@ Outputs: `model` (generation model + learned LoRA), `session` (handle for the fe
 | Input | Default | Meaning |
 |---|---|---|
 | `model` | | The training base: the raw (non-turbo) model. int8 recommended. |
-| `session` | `default` | Session name. LoRA, samples and logs are stored under this name. |
+| `session` | `default` | Session name. LoRA, samples and logs are stored under this name. Letters of any language are kept; spaces and other symbols become `_`. |
 | `enabled` | on | Off passes the model through: no LoRA, no training. |
 | `strength` | 1.0 | LoRA strength at generation time. 0 turns the effect off. |
 | `train_steps` | 10 | Optimizer steps per run that has new feedback. |

@@ -21,6 +21,8 @@ REFINE_FOLLOW = "follow sampler"
 REFINE_MANUAL = "manual"
 _LEGACY_REFINE_MANUAL = "직접 지정"   # legacy Korean value of REFINE_MANUAL (anything else = follow sampler)
 
+REFINE_TAG = "lfu_refine_request"   # extra_pnginfo key: request version of a refine run (js requestRefine)
+
 # UI messages sent to the frontend. English text is sent under the original keys; the same message is sent as
 # {"key", "params"} under "<name>_i18n" so the frontend can show a localised version (keys mirror js I18N).
 MESSAGES = {
@@ -154,8 +156,12 @@ class LearnFromUse:
                    force_train=False, anchor_weight=1.0, dislike_strength=1.0, **kwargs):
         if force_train and enabled:
             return float("nan")   # NaN != NaN -> re-executes on every queue
-        s = S.get_session(session, storage_dir or "")
-        return f"{s.feedback_version}|{S.sanitize_name(session)}|{s.dir}|{enabled}|{strength}|{train_steps}|" \
+        if session is None or storage_dir is None:    # linked inputs have no value here
+            where = f"{S.seen_feedback_version()}|linked"
+        else:
+            s = S.get_session(session, storage_dir)
+            where = f"{S.seen_feedback_version(s)}|{s.name}|{s.dir}"
+        return f"{where}|{enabled}|{strength}|{train_steps}|" \
                f"{learning_rate}|{rank}|{loss_mode}|{beta}|{replay}|{anchor_weight}|{dislike_strength}"
 
     def run(self, model, session, enabled, strength, train_steps, learning_rate, rank, loss_mode, beta, replay,
@@ -190,16 +196,19 @@ class LearnFromUse:
             dis_run = dis_steps > 0 and (dis_new or dis_force)
             if dis_run and dis_steps < int(train_steps):
                 main_steps = int(train_steps) - dis_steps
-        if sess.untrained_ids() or main_force:
-            trainer.train(model, sess, train_steps=main_steps, learning_rate=learning_rate, rank=rank,
-                          loss_mode=loss_mode, beta=beta, replay=replay, force=main_force,
-                          train_resolution=int(train_resolution or 0), anchor_weight=float(anchor_weight),
-                          timestep_sampling=timestep_sampling)
-        if sft and dis_run:
-            trainer.train(model, sess.dislike, train_steps=dis_steps, learning_rate=learning_rate, rank=rank,
-                          loss_mode="sft", beta=beta, replay=replay, force=dis_force or bool(force_train),
-                          train_resolution=int(train_resolution or 0), anchor_weight=float(anchor_weight),
-                          timestep_sampling=timestep_sampling)
+        try:
+            if sess.untrained_ids() or main_force:
+                trainer.train(model, sess, train_steps=main_steps, learning_rate=learning_rate, rank=rank,
+                              loss_mode=loss_mode, beta=beta, replay=replay, force=main_force,
+                              train_resolution=int(train_resolution or 0), anchor_weight=float(anchor_weight),
+                              timestep_sampling=timestep_sampling)
+            if sft and dis_run:
+                trainer.train(model, sess.dislike, train_steps=dis_steps, learning_rate=learning_rate, rank=rank,
+                              loss_mode="sft", beta=beta, replay=replay, force=dis_force or bool(force_train),
+                              train_resolution=int(train_resolution or 0), anchor_weight=float(anchor_weight),
+                              timestep_sampling=timestep_sampling)
+        finally:
+            sess.end_training()
 
         out = trainer.build_inference_model(gen, sess, strength, float(dislike_strength) if sft else 0.0)
         return (out, {"session": sess.name, "lora_version": sess.lora_version}, trainer.build_base_model(gen))
@@ -248,7 +257,7 @@ class LearnFromUseFeedback:
                                                  "cycles; drawn without it the texture stayed close to the "
                                                  "original and the corrections were still learned."}),
             },
-            "hidden": {"prompt": "PROMPT", "unique_id": "UNIQUE_ID"},
+            "hidden": {"prompt": "PROMPT", "unique_id": "UNIQUE_ID", "extra_pnginfo": "EXTRA_PNGINFO"},
         }
 
     RETURN_TYPES = ()
@@ -264,10 +273,14 @@ class LearnFromUseFeedback:
     def register(self, session=None, images=None, latent=None, positive=None, model=None, vae=None, clip=None,
                  refine_settings=REFINE_FOLLOW, refine_steps=8, refine_sampler="euler",
                  refine_scheduler="simple", refine_denoise=0.75, grow_mask=16, correct_with_lora=False,
-                 prompt=None, unique_id=None):
-        # --- refine branch (D4): a pending request means this run was queued by the panel's inpaint correction button ---
+                 prompt=None, unique_id=None, extra_pnginfo=None):
+        # --- refine branch (D4): the panel's inpaint correction button tags its run with the request version, so an
+        # ordinary generation that runs in between neither takes the request nor loses its own images ---
         if session is not None:
-            req = S.get_session(session["session"]).take_refine_request()
+            tag = extra_pnginfo.get(REFINE_TAG) if isinstance(extra_pnginfo, dict) else None
+            req = S.get_session(session["session"]).take_refine_request(tag)
+            if req is None and tag is not None:      # e.g. ComfyUI was restarted in between
+                return _ui_message("lfu_refine_message", "refine_sample_missing")
             if req is not None:
                 if model is None or vae is None:
                     return _ui_message("lfu_refine_message", "refine_need_model_vae")

@@ -24,6 +24,7 @@ import re
 import shutil
 import threading
 import time
+import unicodedata
 import uuid
 from dataclasses import dataclass
 
@@ -70,9 +71,20 @@ _REGISTRY_LOCK = threading.Lock()
 
 
 def sanitize_name(name) -> str:
-    name = re.sub(r"[^A-Za-z0-9_.-]", "_", str(name or "").strip())
+    """Folder-safe name. Letters of any script are kept: replacing them all by "_" made different names (e.g. two
+    Korean ones of the same length) share one session."""
+    name = re.sub(r"[^\w.-]", "_", unicodedata.normalize("NFC", str(name or "").strip()))
     name = name.strip(".")
     return name or "default"
+
+
+def _warn_legacy_dir(name, root):
+    """Until 2026-12-22 non-ASCII letters became "_": point to such a folder instead of silently starting over.
+    It is not adopted automatically, because several names may have been mixed in it."""
+    old = re.sub(r"[^A-Za-z0-9_.-]", "_", name)
+    if old != name and not os.path.isdir(os.path.join(root, name)) and os.path.isdir(os.path.join(root, old)):
+        logging.warning("[LFU] session %s starts empty. Earlier versions stored it as %s in %s; to continue it, "
+                        "close ComfyUI and rename that folder to %s", name, old, root, name)
 
 
 def default_root_dir() -> str:
@@ -96,6 +108,23 @@ def global_refine_version() -> int:
     return sum(s.refine_request_version for s in sessions)
 
 
+def seen_feedback_version(session=None) -> int:
+    """Feedback version for the main node's IS_CHANGED, remembered as seen (see Session.unrate).
+    session None = sum over all live sessions: a linked `session` / `storage_dir` input arrives as None there,
+    so the session cannot be named."""
+    if session is None:
+        with _REGISTRY_LOCK:
+            sessions = list(_REGISTRY.values())
+    else:
+        sessions = [session]
+    total = 0
+    for s in sessions:
+        with s.lock:
+            s.seen_version = s.feedback_version
+            total += s.feedback_version
+    return total
+
+
 def get_session(name, storage_dir=None) -> "Session":
     """`storage_dir` None = keep whatever root the session already has (routes / feedback node).
     A different explicit root re-creates the session from that folder (in-memory state dropped)."""
@@ -110,6 +139,7 @@ def get_session(name, storage_dir=None) -> "Session":
         else:
             root = s.root if s is not None else default_root_dir()
         if s is None:
+            _warn_legacy_dir(name, root)
             s = Session(name, root)
             _REGISTRY[name] = s
         return s
@@ -189,6 +219,8 @@ class Session:
 
         self.lora_version = 0
         self.feedback_version = 0
+        self.seen_version = 0     # feedback_version last reported to ComfyUI's cache (IS_CHANGED)
+        self.training_ids = set() # samples of the training run in progress: cannot be cancelled or re-masked
         self.kto_ema = None       # float | None
         self.rank = None
         self.lora_prefix = DEFAULT_LORA_PREFIX   # set by the main node (lora_name)
@@ -207,7 +239,7 @@ class Session:
         self.index: dict = {}     # sample_id -> metadata dict
 
         # D4 inpaint-correction pairs (in memory only)
-        self.refine_request = None          # {"sample_id", "mask", "seed", "prompt", "trace_from"} | None
+        self.refine_requests: dict = {}     # request version -> {"sample_id", "mask", "seed", "prompt", ...}
         self.refine_request_version = 0
         self.refine_candidates: dict = {}   # candidate_id -> dict (insertion ordered, max MAX_REFINE_CANDIDATES)
 
@@ -258,23 +290,31 @@ class Session:
             logging.exception("[LFU] failed to read index.json for session %s", self.name)
 
     def _restore_lora(self):
-        latest = self._latest_snapshot()
-        if latest is not None:
-            ver, path = latest
+        snaps = snapshot_files(self.lora_dir)
+        loaded_ver = None
+        for ver, fn in reversed(snaps):          # newest first; an unreadable file falls back to the one before
+            path = os.path.join(self.lora_dir, fn)
             try:
                 import safetensors.torch
                 self.lora_sd = safetensors.torch.load_file(path, device="cpu")
-                self.lora_version = ver
+                loaded_ver = ver
+                break
             except Exception:
                 logging.exception("[LFU] failed to load snapshot %s", path)
-                self.lora_sd = None
+        if snaps:
+            # keep counting from the newest number even if that file was unreadable: a lower number would be
+            # pruned as the oldest snapshot and lose to the broken file on the next start
+            self.lora_version = snaps[-1][0]
+            if loaded_ver != self.lora_version:
+                logging.warning("[LFU] session %s: newest LoRA v%d is unreadable, continuing from %s", self.name,
+                                self.lora_version, "scratch" if loaded_ver is None else f"v{loaded_ver}")
 
         state_path = self.state_path
         if os.path.isfile(state_path):
             try:
                 st = torch.load(state_path, map_location="cpu", weights_only=False)
                 # only trust optimizer state if it belongs to the snapshot we loaded
-                if self.lora_sd is not None and int(st.get("lora_version", -1)) == self.lora_version:
+                if loaded_ver is not None and int(st.get("lora_version", -1)) == loaded_ver:
                     self.opt_state = st.get("optimizer")
                 self.kto_ema = st.get("kto_ema")
                 self.rank = st.get("rank")
@@ -284,13 +324,6 @@ class Session:
         if self.lora_sd is not None:
             logging.info("[LFU] session %s restored: lora v%d, %d feedback items",
                          self.name, self.lora_version, len(self.index))
-
-    def _latest_snapshot(self):
-        snaps = snapshot_files(self.lora_dir)
-        if not snaps:
-            return None
-        v, fn = snaps[-1]
-        return v, os.path.join(self.lora_dir, fn)
 
     # ---------------------------------------------------------------- pending
     def register_pending(self, samples):
@@ -366,7 +399,7 @@ class Session:
             meta = self.index.get(sample_id)
             if p is None or meta is None or meta.get("kind") == "pair":
                 raise KeyError(sample_id)
-            if meta.get("trained"):
+            if meta.get("trained") or sample_id in self.training_ids:
                 raise ValueError("already trained")
             self.index.pop(sample_id)
             for path in (self._sample_path(sample_id), os.path.join(self.samples_dir, f"{sample_id}.png")):
@@ -376,8 +409,11 @@ class Session:
                     pass
             self.recent_rated.pop(sample_id, None)
             self.pending[sample_id] = p
-            # undo the submit's bump: if nothing ran in between, the main node stays cached (no regeneration)
-            self.feedback_version = max(0, self.feedback_version - 1)
+            # undo the submit's bump: if nothing ran in between, the main node stays cached (no regeneration).
+            # Never below the version of the last run: the next rating would bring that number back and ComfyUI
+            # would take the node from its cache, leaving the new rating untrained
+            if self.feedback_version > self.seen_version:
+                self.feedback_version -= 1
             self._write_index()
             self.append_log({"event": "feedback_cancel", "ts": time.time(), "sample_id": sample_id,
                              "label": meta.get("label")})
@@ -389,7 +425,7 @@ class Session:
             meta = self.index.get(sample_id)
             if sample_id not in self.recent_rated or meta is None or meta.get("kind") == "pair":
                 raise KeyError(sample_id)
-            if meta.get("trained"):
+            if meta.get("trained") or sample_id in self.training_ids:
                 raise ValueError("already trained")
             path = self._sample_path(sample_id)
             item = torch.load(path, map_location="cpu", weights_only=False)
@@ -421,20 +457,29 @@ class Session:
             raise KeyError(sample_id)
         return {"latent": item["latent"], "cond": item["cond"], "lora_version": int(item.get("lora_version", 0))}
 
-    def set_refine_request(self, sample_id, mask, seed, prompt="", trace_from=None):
+    def set_refine_request(self, sample_id, mask, seed, prompt="", trace_from=None, tagged=False):
         """`prompt` = optional inpaint-only text (sampling only; the pair still trains on the original cond).
         `trace_from` = node id of the sampler-side link the feedback node's latent came from (the panel drops
-        that link from the refine run so upstream samplers are not re-executed)."""
+        that link from the refine run so upstream samplers are not re-executed).
+        `tagged`: the caller sends the returned version along with its refine run, and only that run may take the
+        request. Untagged (scripts): the next run of the feedback node takes it, whatever that run is."""
         with self.lock:
-            self.refine_request = {"sample_id": sample_id, "mask": mask, "seed": int(seed),
-                                   "prompt": prompt or "", "trace_from": trace_from}
+            if not tagged:      # one untagged request at a time: the newest replaces the older one
+                self.refine_requests = {v: q for v, q in self.refine_requests.items() if q["tagged"]}
             self.refine_request_version += 1
+            self.refine_requests[self.refine_request_version] = {
+                "sample_id": sample_id, "mask": mask, "seed": int(seed), "prompt": prompt or "",
+                "trace_from": trace_from, "tagged": bool(tagged)}
+            while len(self.refine_requests) > MAX_REFINE_CANDIDATES:    # runs that never arrived
+                self.refine_requests.pop(next(iter(self.refine_requests)))
             return self.refine_request_version
 
-    def take_refine_request(self):
+    def take_refine_request(self, version=None):
+        """The request of the refine run tagged `version`; None = a run without a tag (untagged requests only)."""
         with self.lock:
-            req, self.refine_request = self.refine_request, None
-            return req
+            if version is None:
+                version = next((v for v, q in self.refine_requests.items() if not q["tagged"]), None)
+            return self.refine_requests.pop(version, None)
 
     def add_refine_candidate(self, sample_id, latent, mask, cond, seed, image_path, lora_version,
                              latent_lose=None):
@@ -541,6 +586,17 @@ class Session:
             items = [(m["ts"], i) for i, m in self.index.items()
                      if not m.get(self._k("trained")) and self._trains(m)]
         return [i for _, i in sorted(items)]
+
+    def begin_training(self):
+        """untrained_ids(), locked against cancelling / re-masking until end_training()."""
+        with self.lock:
+            ids = self.untrained_ids()
+            self.training_ids.update(ids)
+            return ids
+
+    def end_training(self):
+        with self.lock:
+            self.training_ids.clear()
 
     def _trains(self, meta):
         return self.train_labels is None or meta["label"] in self.train_labels
@@ -731,6 +787,7 @@ class DislikeLoraView(Session):
     dir = property(lambda self: self.parent.dir)
     lock = property(lambda self: self.parent.lock)
     index = property(lambda self: self.parent.index)
+    training_ids = property(lambda self: self.parent.training_ids)
     feedback_version = property(lambda self: self.parent.feedback_version)
     lora_prefix = property(lambda self: self.parent.lora_prefix)
     keep_snapshots = property(lambda self: self.parent.keep_snapshots)

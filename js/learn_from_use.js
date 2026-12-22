@@ -827,6 +827,7 @@ async function requestRefine(item) {
                 seed,
                 prompt: text,
                 trace_from: traceFrom,
+                tagged: true,
             }),
         });
         let j = await res.json();
@@ -838,7 +839,8 @@ async function requestRefine(item) {
                 client_id: api.clientId,
                 prompt: p.output,
                 partial_execution_targets: [String(refNode.id)],
-                extra_data: { extra_pnginfo: { workflow: p.workflow } },
+                // the tag lets only this run take the request (nodes.py REFINE_TAG)
+                extra_data: { extra_pnginfo: { workflow: p.workflow, lfu_refine_request: j.request_version } },
             }),
         });
         if (!res.ok) {

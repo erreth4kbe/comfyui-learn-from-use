@@ -204,7 +204,8 @@ async def lfu_refine_request(request):
     except Exception as e:
         logging.exception("[LFU] refine source lookup failed")
         return web.json_response({"error": f"lookup failed: {e}"}, status=500)
-    version = sess.set_refine_request(sample_id, mask, seed, prompt=text, trace_from=trace_from)
+    version = sess.set_refine_request(sample_id, mask, seed, prompt=text, trace_from=trace_from,
+                                      tagged=data.get("tagged") is True)
     return web.json_response({"ok": True, "request_version": version})
 
 
